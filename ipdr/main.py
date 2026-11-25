@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import agent, catalog, charts, context, dictionary, explore, llm, retrieval, sql_guard, store, voice
+from . import agent, catalog, charts, context, dictionary, explore, llm, progress, retrieval, sql_guard, store, voice
 from .config import ROOT, settings
 from .db import QueryError, db
 
@@ -92,6 +92,8 @@ def _result_data(plan: dict, sql_run: str, result, steps: list[str], seconds: fl
         "steps": steps,
         "seconds": seconds,
         "source": source,
+        "verification": plan.get("verification"),
+        "choices": plan.get("choices") or [],
     }
 
 
@@ -263,8 +265,9 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
                 raise agent.AgentError(f"The database is not reachable: {e}") from e
             if earlier:
                 events.put({"type": "step", "text": f"Answering your earlier question: “{earlier}”"})
-            ans = agent.answer(question, turns, cfg, rng,
-                               lambda text: events.put({"type": "step", "text": text}), cancel)
+            with progress.reporting(events.put, cancel):
+                ans = agent.answer(question, turns, cfg, rng,
+                                   lambda text: events.put({"type": "step", "text": text}), cancel)
             if earlier:
                 ans.steps.insert(0, f"Answering your earlier question: “{earlier}”")
             seconds = agent.elapsed(started)
@@ -273,7 +276,11 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
                 kind = plan["status"]
                 msg = store.add_message(cid, "assistant", kind, plan.get("message", ""),
                                         {"title": plan.get("title", ""), "understood": plan.get("understood", ""),
-                                         "steps": ans.steps, "seconds": seconds, "source": source})
+                                         "steps": ans.steps, "seconds": seconds, "source": source,
+                                         "choices": plan.get("choices") or [],
+                                         "questions": plan.get("questions") or [],
+                                         "base_question": plan.get("base_question", ""),
+                                         "default_question": plan.get("default_question", "")})
                 _audit(event="chat", conversation=cid, question=body.question, status=kind, provider=cfg.provider,
                        model=cfg.model, usage=ans.usage)
             else:

@@ -76,6 +76,7 @@ function answerForCopy(d, conclusion) {
   if (d.understood) lines.push(`Understood as: ${d.understood}`);
   (d.assumptions || []).forEach((a) => lines.push(`${a.label}: ${a.value}`));
   if (d.explanation) lines.push("", d.explanation);
+  if (d.verification && d.verification.note) lines.push("", d.verification.note);
   lines.push("", cols.join("\t"), ...rows.map((row) => row.map(cell).join("\t")));
   if (r.rows.length > rows.length) lines.push(`(first ${rows.length} of ${r.rows.length} rows; download the CSV for all)`);
   if (conclusion) {
@@ -109,6 +110,211 @@ function meta(parts, extra) {
   return row;
 }
 
+// Clickable choices. mode "options": the answers to a clarifying question (prominent, plus "Something else");
+// "readings": other readings of an answered question; "suggest": related questions the data can answer.
+function choicesBlock(choices, mode) {
+  if (!choices || !choices.length) return null;
+  const heading = { options: "Pick one:", readings: "Did you mean another reading?", suggest: "You could ask:" }[mode];
+  const box = el("div", { class: `choices ${mode}`, role: "group", "aria-label": heading });
+  const pick = (btn, question) => {
+    $$("button", box).forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+    document.dispatchEvent(new CustomEvent("ipdr:ask", { detail: { question } }));
+  };
+  const buttons = choices.map((c) => {
+    const b = el("button", { type: "button", class: "choice", title: c.question, "aria-pressed": "false", text: c.label });
+    b.addEventListener("click", () => pick(b, c.question));
+    return b;
+  });
+  if (mode === "options") {
+    const other = el("button", { type: "button", class: "choice other", text: "Something else…", title: "Type your own answer in the box below" });
+    other.addEventListener("click", () => document.dispatchEvent(new CustomEvent("ipdr:ask", { detail: { question: "" } })));
+    buttons.push(other);
+  }
+  box.append(el("span", { class: "choices-label", text: heading }), ...buttons);
+  return box;
+}
+
+// Ask-back card. One question at a time (tabs when there are several, then a review), each option on its own row
+// with a number, a label, a one-line description and "Recommended" / "Last time" tags, plus an "Other" row to type
+// your own. Keyboard: Up/Down move, 1-9 pick, Enter confirms, Left/Right switch questions. After asking, the card
+// folds into a one-line summary of the choices.
+const ASK_MEMORY = "ipdr.ask.last.";
+const recall = (id) => { try { return localStorage.getItem(ASK_MEMORY + id); } catch { return null; } };
+const memorize = (id, label) => { try { localStorage.setItem(ASK_MEMORY + id, label); } catch { /* private mode */ } };
+
+function askCard(d) {
+  let groups = d.questions || [];
+  if (!groups.length && (d.choices || []).length) {
+    groups = [{ id: "choice", label: "Choose", text: "", default: null,
+      options: d.choices.map((c) => ({ label: c.label, question: c.question, description: c.description || "" })) }];
+  }
+  if (!groups.length) return null;
+  const single = groups.length === 1;
+  const OTHER = -2;
+  const picks = groups.map((g) => {
+    const last = recall(g.id);
+    const li = last ? g.options.findIndex((o) => o.label === last && o.add !== undefined) : -1;
+    return li >= 0 ? li : (g.default === null || g.default === undefined ? -1 : g.default);
+  });
+  const lastUsed = groups.map((g) => { const l = recall(g.id); return l ? g.options.findIndex((o) => o.label === l) : -1; });
+  const typed = groups.map(() => "");
+  let cur = 0;
+  let cursor = Math.max(picks[0], 0);
+  const box = el("div", { class: "ask", tabindex: "0", role: "group", "aria-label": "Question from the app" });
+
+  const answerOf = (gi) => {
+    const g = groups[gi];
+    if (picks[gi] === OTHER) return typed[gi].trim() ? typed[gi].trim() : "";
+    return picks[gi] >= 0 ? g.options[picks[gi]].label : "";
+  };
+  const complete = () => groups.every((g, gi) => picks[gi] >= 0 || (picks[gi] === OTHER && typed[gi].trim()));
+  const build = () => {
+    if (single) {
+      const g = groups[0];
+      if (picks[0] === OTHER) return g.options[0].question ? typed[0].trim() : `${d.base_question || ""} ${typed[0].trim()}`.trim();
+      const o = g.options[picks[0]];
+      return o.question || (d.base_question || "") + (o.add || "");
+    }
+    return (d.base_question || "") + groups.map((g, gi) =>
+      picks[gi] === OTHER ? ` ${typed[gi].trim()}` : (g.options[picks[gi]].add || "")).join("");
+  };
+
+  const submit = () => {
+    if (!complete()) return;
+    groups.forEach((g, gi) => { if (picks[gi] >= 0 && g.options[picks[gi]].add !== undefined) memorize(g.id, g.options[picks[gi]].label); });
+    const question = build();
+    fold(groups.map((g, gi) => [g.label, answerOf(gi)]));
+    document.dispatchEvent(new CustomEvent("ipdr:ask", { detail: { question } }));
+  };
+
+  const fold = (pairs) => {
+    box.classList.add("answered");
+    box.removeAttribute("tabindex");
+    box.replaceChildren(el("p", { class: "ask-done" },
+      el("span", { class: "ask-check", "aria-hidden": "true", text: "✓" }),
+      ...pairs.flatMap(([k, v], i) => [i ? el("span", { class: "sep", text: "·" }) : null,
+        groups.length > 1 || k !== "Choose" ? el("span", { class: "ask-k", text: `${k}: ` }) : null, el("span", { text: v })])));
+  };
+  box._answered = (text) => { if (!box.classList.contains("answered")) fold([["Answered", text]]); };
+
+  const choose = (gi, oi) => {
+    picks[gi] = oi;
+    if (oi === OTHER) { render(); const inp = $(".ask-other input", box); if (inp) inp.focus(); return; }
+    if (single) { submit(); return; }
+    cur = Math.min(cur + 1, groups.length);
+    cursor = cur < groups.length ? Math.max(picks[cur], 0) : 0;
+    render();
+    box.focus({ preventScroll: true });
+  };
+
+  const tag = (text, cls) => el("span", { class: `ask-tag ${cls}`, text });
+
+  function render() {
+    const nodes = [];
+    if (!single) {
+      nodes.push(el("div", { class: "ask-tabs", role: "tablist" },
+        ...groups.map((g, gi) => {
+          const done = picks[gi] >= 0 || (picks[gi] === OTHER && typed[gi].trim());
+          const t = el("button", { type: "button", role: "tab", class: `ask-tab${gi === cur ? " on" : ""}`,
+            "aria-selected": String(gi === cur), text: (done ? "✓ " : "") + g.label });
+          t.addEventListener("click", () => { cur = gi; cursor = Math.max(picks[gi], 0); render(); });
+          return t;
+        }),
+        (() => {
+          const t = el("button", { type: "button", role: "tab", class: `ask-tab${cur === groups.length ? " on" : ""}`,
+            "aria-selected": String(cur === groups.length), text: "Review" });
+          t.addEventListener("click", () => { cur = groups.length; render(); });
+          return t;
+        })()));
+    }
+    if (cur < groups.length) {
+      const g = groups[cur];
+      if (g.text) nodes.push(el("p", { class: "ask-q", text: g.text }));
+      const list = el("ol", { class: "ask-options", role: "listbox", "aria-label": g.label });
+      g.options.forEach((o, oi) => {
+        const row = el("li", { role: "option", class: `ask-opt${oi === cursor ? " cursor" : ""}${picks[cur] === oi ? " picked" : ""}`,
+          "aria-selected": String(picks[cur] === oi) },
+          el("span", { class: "ask-num", text: String(oi + 1) }),
+          el("span", { class: "ask-main" },
+            el("span", { class: "ask-label" }, el("span", { text: o.label }),
+              o.recommended ? tag("Recommended", "rec") : null,
+              lastUsed[cur] === oi && !o.recommended ? tag("Last time", "last") : null),
+            o.description ? el("span", { class: "ask-desc", text: o.description }) : null));
+        row.addEventListener("click", () => { cursor = oi; choose(cur, oi); });
+        row.addEventListener("mousemove", () => { if (cursor !== oi) { cursor = oi; markCursor(list); } });
+        list.append(row);
+      });
+      const oi = g.options.length;
+      const input = el("input", { type: "text", placeholder: "Type your own answer", value: typed[cur],
+        "aria-label": `Other ${g.label.toLowerCase()}` });
+      input.addEventListener("input", () => { typed[cur] = input.value; picks[cur] = OTHER; });
+      input.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter" && input.value.trim()) { e.preventDefault(); typed[cur] = input.value; choose(cur, OTHER); if (!single) render(); }
+        if (e.key === "Escape") { input.blur(); box.focus(); }
+      });
+      const otherRow = el("li", { role: "option", class: `ask-opt ask-other${oi === cursor ? " cursor" : ""}${picks[cur] === OTHER ? " picked" : ""}` },
+        el("span", { class: "ask-num", text: String(oi + 1) }),
+        el("span", { class: "ask-main" }, el("span", { class: "ask-label", text: "Other" }), input));
+      otherRow.addEventListener("click", (e) => { if (e.target !== input) { cursor = oi; picks[cur] = OTHER; render(); $(".ask-other input", box)?.focus(); } });
+      list.append(otherRow);
+      nodes.push(list);
+    } else {
+      nodes.push(el("ul", { class: "ask-review" }, ...groups.map((g, gi) => el("li", {},
+        el("span", { class: "ask-k", text: `${g.label}: ` }),
+        el("span", { text: answerOf(gi) || "not chosen yet" })))));
+      nodes.push(el("p", { class: "ask-preview", text: complete() ? `Will ask: “${build()}”` : "Answer every question first." }));
+    }
+    const askBtn = el("button", { type: "button", class: "btn btn-primary btn-sm", text: "Ask", disabled: !complete() });
+    askBtn.addEventListener("click", submit);
+    const back = !single && cur > 0 ? el("button", { type: "button", class: "btn btn-sm", text: "Back" }) : null;
+    back?.addEventListener("click", () => { cur -= 1; cursor = Math.max(picks[cur], 0); render(); });
+    const next = !single && cur < groups.length ? el("button", { type: "button", class: "btn btn-sm", text: "Next" }) : null;
+    next?.addEventListener("click", () => { cur += 1; cursor = cur < groups.length ? Math.max(picks[cur], 0) : 0; render(); });
+    nodes.push(el("div", { class: "ask-foot" },
+      el("span", { class: "ask-hint", text: single ? "↑↓ to move · Enter to choose · 1–9 to pick" : "↑↓ to move · Enter to choose · ←→ questions" }),
+      el("span", { class: "spacer" }), back, next, single ? null : askBtn));
+    box.replaceChildren(...nodes);
+  }
+
+  function markCursor(list) {
+    $$(".ask-opt", list).forEach((r, i) => r.classList.toggle("cursor", i === cursor));
+  }
+
+  box.addEventListener("keydown", (e) => {
+    if (box.classList.contains("answered") || e.target.tagName === "INPUT") return;
+    if (cur >= groups.length) {
+      if (e.key === "Enter") { e.preventDefault(); submit(); }
+      if (e.key === "ArrowLeft") { cur = groups.length - 1; render(); }
+      return;
+    }
+    const n = groups[cur].options.length + 1;
+    if (e.key === "ArrowDown") { e.preventDefault(); cursor = (cursor + 1) % n; render(); box.focus({ preventScroll: true }); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); cursor = (cursor - 1 + n) % n; render(); box.focus({ preventScroll: true }); }
+    else if (e.key === "Enter") { e.preventDefault(); choose(cur, cursor === n - 1 ? OTHER : cursor); }
+    else if (/^[1-9]$/.test(e.key) && Number(e.key) <= n) { e.preventDefault(); cursor = Number(e.key) - 1; choose(cur, cursor === n - 1 ? OTHER : cursor); }
+    else if (!single && e.key === "ArrowRight") { cur = Math.min(cur + 1, groups.length); cursor = cur < groups.length ? Math.max(picks[cur], 0) : 0; render(); box.focus({ preventScroll: true }); }
+    else if (!single && e.key === "ArrowLeft" && cur > 0) { cur -= 1; cursor = Math.max(picks[cur], 0); render(); box.focus({ preventScroll: true }); }
+  });
+
+  render();
+  return box;
+}
+
+// Result of the second, independent query (only for question shapes where mistakes are most likely).
+function verificationBlock(v) {
+  if (!v || !v.status) return null;
+  if (v.status === "agreed") return el("p", { class: "verify ok", text: v.note });
+  if (v.status === "not_checked") return el("p", { class: "verify muted", text: v.note });
+  const other = v.other_sql
+    ? el("details", { class: "verify-other" },
+        el("summary", { text: "The other query" }),
+        v.other_understood ? el("p", { text: `Understood as: ${v.other_understood}` }) : null,
+        el("pre", { class: "sql", html: highlightSql(v.other_sql) }))
+    : null;
+  return el("div", { class: "verify warn", role: "note" }, el("p", { text: v.note }), other);
+}
+
 function stepsBlock(steps) {
   if (!steps || !steps.length) return { toggle: null, list: null };
   const list = el("ol", { class: "steps", hidden: true }, steps.map((s) => el("li", { text: s })));
@@ -132,10 +338,14 @@ function renderReply(msg) {
     list,
     understoodLine(d.understood),
     d.title && kind !== "error" ? el("h3", { class: "reply-title", text: d.title }) : null,
-    el("p", { class: "reply-text", text: msg.content }),
+    kind === "clarify" && (d.questions || []).length === 1 ? null
+      : el("p", { class: "reply-text", text: kind === "clarify" && (d.questions || []).length > 1
+        ? msg.content.split(". ")[0] + "." : msg.content }),
+    kind === "clarify" ? askCard(d) : kind === "cannot_answer" ? choicesBlock(d.choices, "suggest") : null,
     el("div", { class: "reply-actions" }, iconButton("copy", "Copy reply", () => copyText(
       [d.understood ? `Understood as: ${d.understood}` : "", msg.content].filter(Boolean).join(String.fromCharCode(10))))),
-    kind === "clarify" ? el("p", { class: "reply-hint", text: "Answer in the box below. Your earlier question stays in context." }) : null);
+    kind === "clarify" && !(d.questions || []).length && !(d.choices || []).length
+      ? el("p", { class: "reply-hint", text: "Answer in the box below. Your earlier question stays in context." }) : null);
 }
 
 function understoodLine(text) {
@@ -343,6 +553,8 @@ export function renderAssistant(msg) {
       ? el("div", { class: "chips" }, d.assumptions.map((a) => el("span", { class: "chip" }, el("b", { text: a.label }), el("span", { text: a.value }))))
       : null,
     d.explanation ? el("p", { class: "explanation", text: d.explanation }) : null,
+    verificationBlock(d.verification),
+    choicesBlock(d.choices, "readings"),
     r.row_count === 0
       ? el("p", { class: "callout", style: "margin-top:12px", text: "No records matched. Try a wider period or check the names in the question." })
       : el("section", { class: "result" },
@@ -362,19 +574,125 @@ export function renderAssistant(msg) {
   return card;
 }
 
+const secs = (s) => {
+  s = Math.max(0, Math.round(s));
+  if (s < 90) return `${s} s`;
+  if (s < 5400) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+  return `${(s / 3600).toFixed(1)} h`;
+};
+
+const big = (n) => {
+  n = Number(n) || 0;
+  for (const [u, size] of [["B", 1e9], ["M", 1e6], ["K", 1e3]]) {
+    if (n >= size) { const v = n / size; return `${v < 100 ? v.toFixed(1) : Math.round(v)}${u}`; }
+  }
+  return String(Math.round(n));
+};
+
+// One line of live detail under the current step. Database events carry the rows read so far, the rows the
+// query will read in total, speed and time left; AI events say whether the model is still reading or writing.
+function progressText(ev, since) {
+  const part = ev.part ? `Part ${ev.part} of ${ev.parts}: ` : "";
+  if (ev.kind === "ai") {
+    if (ev.phase === "writing") return `AI model is writing its answer: ${nf.format(ev.chars || 0)} characters so far`;
+    return `AI model is reading the request${ev.turn > 1 ? ` (round ${ev.turn})` : ""}: ${secs(since)}`;
+  }
+  const read = ev.read_rows || 0, total = ev.total_rows || 0;
+  switch (ev.phase) {
+    case "starting": return `${part}Sending the query to the database`;
+    case "waiting": return `${part}Waiting for the database to start: ${secs(ev.elapsed || since)}`;
+    case "reading": {
+      const pct = total ? Math.min(99, Math.floor((100 * read) / total)) : null;
+      let t = `${part}Reading records: ${big(read)}${total ? ` of ${big(total)} (${pct}%)` : ""}`;
+      if (ev.rate) t += ` · ${big(ev.rate)}/s`;
+      if (ev.eta != null) t += ` · about ${secs(ev.eta)} left`;
+      if (ev.eta > 120) t += ". This is a heavy query: you can stop it at any time";
+      return t;
+    }
+    case "merging": return `${part}All ${big(total || read)} records read. Combining the results: ${secs(ev.elapsed || since)}`;
+    case "sending": return `${part}Receiving the rows`;
+    case "done":
+      if (ev.cached) return "Same query as a moment ago: its result was reused, no database work";
+      return `${part}Done: ${big(read)} records read in ${secs(ev.elapsed || 0)}`;
+    default: return part + (ev.note || "Working");
+  }
+}
+
 export function renderPending() {
   const list = el("ol", { class: "steps" });
   const timer = el("span", { class: "timer", text: "0 s" });
   const node = el("article", { class: "answer pending" }, meta(["Working on it"], timer), list);
   const started = performance.now();
-  const id = setInterval(() => { timer.textContent = `${Math.round((performance.now() - started) / 1000)} s`; }, 1000);
+  let stepStarted = started;
+  const lines = new Map(); // key -> {row, text, bar, ev, at}
+  const now = () => performance.now();
+
+  const paint = (line) => {
+    const ev = line.ev;
+    line.text.textContent = progressText(ev, (now() - line.at) / 1000);
+    const total = ev.total_rows || 0;
+    const showBar = ev.kind === "db" && ev.phase === "reading" && total > 0;
+    line.bar.hidden = !showBar;
+    if (showBar) line.bar.firstChild.style.width = `${Math.min(100, (100 * (ev.read_rows || 0)) / total).toFixed(1)}%`;
+    line.row.classList.toggle("done", ev.phase === "done");
+    if (ev.note && ev.phase !== "done" && ev.phase !== "split" && ev.phase !== "retry") {
+      line.note.textContent = ev.note; line.note.hidden = false;
+    } else {
+      line.note.hidden = true;
+    }
+  };
+
+  const id = setInterval(() => {
+    timer.textContent = secs((now() - started) / 1000);
+    const cur = $("li.now .step-time", list);
+    if (cur) cur.textContent = secs((now() - stepStarted) / 1000);
+    lines.forEach((line) => { if (line.ev.kind === "ai" && line.ev.phase !== "writing") paint(line); });
+  }, 1000);
+
+  const closeStep = (li) => {
+    li.classList.remove("now");
+    const t = $(".step-time", li);
+    if (t) t.textContent = secs((now() - stepStarted) / 1000);
+    // Keep a finished database line (it says how much was read and how long it took); drop the rest.
+    $$(".prog", li).forEach((p) => { if (!p.classList.contains("done") || p.dataset.kind === "ai") p.remove(); });
+    lines.clear();
+  };
+
   return {
     node,
     step(text) {
       const prev = $("li.now", list);
-      if (prev && prev.textContent === text) return;
-      if (prev) prev.classList.remove("now");
-      list.append(el("li", { class: "now", text }));
+      if (prev && $(".step-text", prev).textContent === text) return;
+      if (prev) closeStep(prev);
+      stepStarted = now();
+      list.append(el("li", { class: "now" },
+        el("span", { class: "step-text", text }),
+        el("span", { class: "step-time", text: "0 s" })));
+    },
+    progress(ev) {
+      const li = $("li.now", list);
+      if (!li) return;
+      // The AI line gives way to database lines once a query runs; it comes back on the next AI round.
+      const key = ev.kind === "ai" ? "ai" : `db${ev.part || ""}`;
+      if (ev.kind === "db" && ev.phase === "split") {
+        // Parts get their own lines; the single-query line is no longer current.
+        const single = lines.get("db");
+        if (single) { single.row.remove(); lines.delete("db"); }
+      }
+      if (ev.kind === "db" && lines.has("ai")) { lines.get("ai").row.remove(); lines.delete("ai"); }
+      let line = lines.get(key);
+      if (!line) {
+        const bar = el("span", { class: "prog-bar", hidden: true }, el("i"));
+        const text = el("span", { class: "prog-text" });
+        const note = el("span", { class: "prog-note", hidden: true });
+        const row = el("div", { class: "prog", "data-kind": ev.kind }, text, bar, note);
+        line = { row, text, bar, note, ev, at: now() };
+        lines.set(key, line);
+        li.append(row);
+      }
+      if (ev.kind === "ai" && line.ev.phase !== ev.phase) line.at = now();
+      line.ev = ev;
+      paint(line);
     },
     done() { clearInterval(id); $$("li.now", list).forEach((li) => li.classList.remove("now")); node.remove(); },
   };

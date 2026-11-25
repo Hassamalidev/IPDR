@@ -708,3 +708,60 @@ examples:
       HAVING handsets > 1
       ORDER BY handsets DESC
       LIMIT 50
+
+  - question: How many subscribers used over 1 GB in total during the last 3 days
+    notes: >
+      A limit on a person's total ("used over 1 GB", "spent more than 2 hours", "made more than 300 connections") is
+      decided per subscriber with HAVING on the total, never with a WHERE condition on single connections.
+    sql: |
+      SELECT count() AS users
+      FROM (
+        SELECT subscriber_id
+        FROM wms_dist.ntc_ssl_log
+        WHERE start_time >= toUnixTimestamp('2026-11-07 00:00:00', 'Asia/Karachi')
+          AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
+          AND position(subscriber_id, '_') = 0
+        GROUP BY subscriber_id
+        HAVING sum(c2s_byte_num + s2c_byte_num) > 1e9
+      )
+
+  - question: How many users were connecting from foreign locations yesterday
+    notes: >
+      Outside Pakistan = a known client_location that does not end in 'Pakistan'. Keep client_location != '':
+      a negative pattern is also true for records with no location, which are not foreign.
+    sql: |
+      SELECT uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users
+      FROM wms_dist.ntc_ssl_log
+      WHERE start_time >= toUnixTimestamp('2026-11-09 00:00:00', 'Asia/Karachi')
+        AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
+        AND client_location != ''
+        AND NOT endsWith(client_location, 'Pakistan')
+
+  - question: Top 10 cells by number of users in Lahore last week
+    notes: A cell is (lac, cid); the same cid exists in several location areas, so group by both.
+    sql: |
+      SELECT lac, cid,
+             uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,
+             count() AS connections
+      FROM wms_dist.ntc_ssl_log
+      WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
+        AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
+        AND client_location = 'Lahore Pakistan'
+        AND cid != ''
+      GROUP BY lac, cid
+      ORDER BY users DESC, connections DESC
+      LIMIT 10
+
+  - question: What percent of all traffic in Pakistan yesterday was TikTok
+    notes: >
+      A share keeps the WHOLE in WHERE (period, place) and puts the part in sumIf; one row, no GROUP BY. Return the
+      part as well when useful.
+    sql: |
+      SELECT round(sumIf(c2s_byte_num + s2c_byte_num, app_label IN ('TikTok', 'TikTok_NonHTTP_Video', 'TikTok_Live',
+                   'TikTok_Upload', 'TikTok_OpenLive', 'DouYin_P2P_Video')) / 1e9, 2) AS tiktok_gb,
+             round(100 * sumIf(c2s_byte_num + s2c_byte_num, app_label IN ('TikTok', 'TikTok_NonHTTP_Video',
+                   'TikTok_Live', 'TikTok_Upload', 'TikTok_OpenLive', 'DouYin_P2P_Video'))
+                   / sum(c2s_byte_num + s2c_byte_num), 2) AS share_pct
+      FROM wms_dist.ntc_ssl_log
+      WHERE start_time >= toUnixTimestamp('2026-11-09 00:00:00', 'Asia/Karachi')
+        AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')

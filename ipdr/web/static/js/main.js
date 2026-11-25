@@ -1,5 +1,5 @@
 
-import { aiReady, api, state } from "./api.js";
+import { aiReady, api, getLLM, state } from "./api.js";
 import { currentModelLabel, initChat, refreshVoice, showChat } from "./chat.js";
 import { renderDictionary } from "./dictionary.js";
 import { renderExplore } from "./explore.js";
@@ -23,11 +23,44 @@ function updatePills() {
 
   const mp = $("#model-pill");
   const ready = aiReady();
-  mp.className = `pill pill-link ${ready ? "" : "warn"}`;
+  // Dot: green once the AI server has answered, red if it does not, amber if the model is missing there or no AI
+  // is set up, grey while checking.
+  const cls = !ready ? "warn" : { ok: "ok", bad: "bad", warn: "warn" }[llm.state] || "";
+  mp.className = `pill pill-link ${cls}`;
   mp.replaceChildren();
   mp.insertAdjacentHTML("beforeend", '<span class="dot"></span>');
   mp.append(ready ? currentModelLabel() : "Connect an AI");
-  mp.title = ready ? "AI provider and model. Click to change." : "No AI key yet. Click to add one.";
+  mp.title = !ready ? "No AI key yet. Click to add one."
+    : llm.state === "ok" ? "Connected: the AI server answers. Click to change the provider or model."
+    : llm.state === "checking" ? "Checking the connection to the AI server…"
+    : `${llm.message} Click to check the settings.`;
+}
+
+// Live check of the AI connection: lists the server's models (no model run, no GPU time). Repeated every minute,
+// so a dropped tunnel turns the dot red soon after.
+const llm = { state: "checking", message: "" };
+let llmChecking = false;
+
+async function checkLLM() {
+  if (llmChecking) return;
+  if (!aiReady()) { llm.state = "none"; updatePills(); return; }
+  llmChecking = true;
+  const before = llm.state;
+  try {
+    const out = await api.listModels();
+    const models = (out && out.models) || [];
+    const model = (getLLM().model || "").toLowerCase();
+    const known = !models.length || models.some((m) => m.toLowerCase() === model || m.toLowerCase().startsWith(model));
+    llm.state = known ? "ok" : "warn";
+    llm.message = known ? "" : `Connected, but the model ${getLLM().model} is not on this server.`;
+  } catch (e) {
+    llm.state = "bad";
+    llm.message = `Not reachable: ${(e && e.message) || "no answer"}.`;
+  } finally {
+    llmChecking = false;
+  }
+  updatePills();
+  if (before === "bad" && llm.state === "ok") toast("The AI server is reachable again.");
 }
 
 async function loadMeta() {
@@ -76,7 +109,12 @@ async function start() {
   initSidebar();
   await loadMeta();
   initChat();
-  onSettingsSaved((quiet) => { updatePills(); refreshVoice(); if (!quiet) toast("Settings saved"); });
+  onSettingsSaved((quiet) => {
+    llm.state = "checking"; updatePills(); refreshVoice(); checkLLM();
+    if (!quiet) toast("Settings saved");
+  });
+  checkLLM();
+  setInterval(checkLLM, 60000);
   window.addEventListener("hashchange", route);
   route();
   setInterval(async () => {

@@ -5,7 +5,7 @@ import re
 
 import requests
 
-from .. import net
+from .. import net, progress
 
 from .base import LLMConfig, LLMError, Tool, ToolCall, Turn
 
@@ -154,8 +154,12 @@ class OpenAISession:
         calls: dict[int, dict] = {}
         finish, usage = "", {}
         resp.encoding = "utf-8"
+        written = 0
+        throttle = progress.Throttle(0.5)
         try:
             for line in resp.iter_lines(decode_unicode=True):
+                if written and throttle.ready():
+                    progress.emit(kind="ai", phase="writing", chars=written)
                 if not line or not line.startswith("data:"):
                     continue
                 payload = line[5:].strip()
@@ -171,7 +175,9 @@ class OpenAISession:
                     delta = ch.get("delta") or {}
                     if delta.get("content"):
                         parts.append(delta["content"])
+                        written += len(delta["content"])
                     for tc in delta.get("tool_calls") or []:
+                        written += len(str((tc.get("function") or {}).get("arguments") or ""))
                         c = calls.setdefault(tc.get("index", len(calls)),
                                              {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                         if tc.get("id"):

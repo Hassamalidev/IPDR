@@ -122,7 +122,9 @@ happens. This also keeps the connection alive through Cloudflare's 100-second ti
 | `dictionary.py` | Merges the built-in field descriptions, any uploaded data dictionary and the live table columns. Works offline if the database is down |
 | `retrieval.py` | Finds the verified examples most similar to a new question (word overlap with domain synonyms) and shows them to the model. Every "Mark as correct" click adds one, so accuracy grows with use |
 | `sql_guard.py` | Safety gate: allows exactly one SELECT on the IPDR table, blocks other tables, table functions, `SETTINGS` and `FORMAT`, adds a row limit, and requires a real time filter so nobody scans the whole table by accident |
-| `db.py` | ClickHouse client over HTTP: read-only mode, limits on run time and memory, query parameters (user text is never pasted into SQL), 10-minute result cache |
+| `db.py` | ClickHouse client over HTTP: read-only mode, limits on run time and memory, query parameters (user text is never pasted into SQL). Streams every query with live progress, stops it on the server when the user presses Stop, detects a frozen SSH tunnel, retries a dropped connection once, and uses the server's result cache plus a 10-minute local one |
+| `split.py` | Rescue for a GROUP BY that runs out of memory: re-runs it as exact hash buckets of one grouping column and merges them in the query's own order |
+| `progress.py` | Carries live progress (AI reading/writing, records read, time left) from the agent, AI adapter and database layer to the browser |
 | `explore.py` | Explore module: turns filters (is, contains, starts with, one of, between…) into parameterised SQL; reads typed look-ups ("0325-3047295", "tiktok karachi", "jazz") into filters |
 | `charts.py` | Decides which charts fit a result from its column types (time, category, measure, coordinates), from 19 types. Never stacks or shows user counts as shares, since one person uses several apps |
 | `llm/` | Provider adapters: `anthropic_llm.py` (SDK, prompt caching, thinking effort, fallback model) and `openai_llm.py` (any OpenAI-compatible API, streaming, recovers tool calls that small models write as plain text) |
@@ -186,8 +188,22 @@ Example: *"pichle hafte karachi me sab se zyada kon si apps use hui?"*
 - Summing a whole month by app (1.57 billion rows) takes about 7 seconds. Counting the rows takes 0.01 seconds,
   because ClickHouse keeps counts in its metadata.
 - **Access:** the app connects over ClickHouse's HTTP interface (port 8123) through an SSH tunnel to the database
-  server. Every query runs with `readonly=2`, a time limit (10 minutes), a memory limit (8 GB) and a result
-  limit. There is no limit on the date range.
+  server. Every query runs with `readonly=2`, a time limit (30 minutes, `IPDR_MAX_EXEC_SECONDS`), a memory limit
+  (8 GB, with spill to disk past 4 GB) and a result limit. There is no limit on the date range.
+- **Heavy queries** (measured 2026-11-25 on the 32-core server):
+  - ClickHouse already spreads one query over all 32 cores (100–300M rows/s). Splitting a query into parallel
+    day ranges was tested and was *slower* (11.0 s against 7.1 s), so the app does not do it.
+  - What does help:
+    - The server's query cache: a full month by app, 12 s the first time and 0.1 s after that.
+    - No second run of a query the model already tested.
+    - Stopping server work on Stop.
+    - An exact hash split for GROUP BYs that exceed memory: a 14-day group-by over every subscriber ID failed
+      at 8 GB, and now answers as 4 parts.
+  - Progress: queries stream in `JSONCompactEachRowWithProgress` format, which gives rows read and the total to
+    read every 0.1 s. The page turns that into a bar, speed and time left.
+  - Stall detection: if the stream goes quiet for 30 s, the app pings the server. A failed ping means the tunnel
+    is down (reported within about a minute instead of waiting 10+ minutes). A successful ping means the server
+    is still merging, and the query keeps running.
 - **App data** (chats, cache, examples) lives in a separate small SQLite file, so the app never writes to
   ClickHouse.
 
@@ -222,8 +238,10 @@ The first version took **4 to 9 minutes** per answer with the free model. Now ty
 2. **Fewer model turns.** Names and dates are resolved by code and handed to the model, so it rarely needs to
    look them up. The self-check runs only for complex questions.
 3. **Answer cache** keyed by the normalised question and the data range.
-4. **Query result cache** (10 minutes) for repeated SQL.
-5. **Streaming** so the analyst sees progress immediately.
+4. **Query result cache:** 10 minutes in the app, plus ClickHouse's own query cache (30 minutes, shared by all
+   users of the app). A test run that returned everything also answers the final run.
+5. **Streaming** so the analyst sees progress immediately: each step with its own timer, whether the AI is still
+   reading or already writing, and for database work the records read, speed and time left.
 
 ---
 

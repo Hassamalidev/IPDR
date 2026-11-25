@@ -60,7 +60,11 @@ def check(sql: str, *, max_rows: int | None = None) -> str:
 
     try:
         statements = [s for s in sqlglot.parse(sql, read="clickhouse") if s is not None]
-    except sqlglot.errors.ParseError:
+    except sqlglot.errors.TokenError:
+        # e.g. a quote that is never closed; this used to crash the whole answer
+        raise GuardError("This query has an unclosed quote or bracket, so it could not be read. Check every "
+                         "'string' and (bracket) is closed, then test it again.") from None
+    except sqlglot.errors.SqlglotError:
         raise GuardError("This query could not be checked, so it was not run. Write it as one plain SELECT (no "
                          "'LIMIT n BY', 'SELECT TOP', 'APPLY' or other special syntax).") from None
     if len(statements) != 1:

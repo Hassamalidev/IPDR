@@ -61,7 +61,7 @@ Status
 - "ok": you have SQL that answers the question.
 - "clarify": only when no sensible default exists and a wrong guess would change the answer, for example \
 a place name you cannot find, or a name that matches several different places equally well. Ask one short \
-question and list the options you found.
+question in message and put each option you found in choices.
 - "cannot_answer": the data does not hold what is needed (device models, roaming and SSL certificate details \
 are empty columns), or the question is not about this data. In plain words, say what is missing and what the \
 data can answer instead, as a question the user could send next. No SQL is run for it, so do not mention "this \
@@ -88,6 +88,12 @@ for a few items compared on 3+ measures, "scatter" for two measures, "map" when 
 several groups). If the user names a chart type, use it. x: category or time column. y: measure column. \
 series: breakdown column or "".
 - message: the question to ask for "clarify", the reason for "cannot_answer", otherwise "".
+- choices: options the user can click, each with a short label (2 to 5 words) and question (the user's \
+question rewritten as one complete question with that option, real names and period included, so it can be \
+asked on its own). For "clarify": 2 to 4 options that answer your question (e.g. "Model Town, Lahore" / "How \
+many users were in Model Town, Lahore last week?"). For "ok": 0 to 3 other readings of an ambiguous question \
+that would give a different answer (e.g. by data volume instead of users); [] when the question is clear. For \
+"cannot_answer": 0 to 2 related questions the data can answer.
 
 Write every text field for analysts: short factual sentences, no emojis, no exclamation marks, no filler.\
 """
@@ -781,6 +787,13 @@ ASSUMPTION = {
     "additionalProperties": False,
 }
 
+CHOICE = {
+    "type": "object",
+    "properties": {"label": {"type": "string"}, "question": {"type": "string"}},
+    "required": ["label", "question"],
+    "additionalProperties": False,
+}
+
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
@@ -802,8 +815,9 @@ PLAN_SCHEMA = {
             "additionalProperties": False,
         },
         "message": {"type": "string"},
+        "choices": {"type": "array", "items": CHOICE},
     },
-    "required": ["understood", "status", "title", "sql", "explanation", "assumptions", "chart", "message"],
+    "required": ["understood", "status", "title", "sql", "explanation", "assumptions", "chart", "message", "choices"],
     "additionalProperties": False,
 }
 

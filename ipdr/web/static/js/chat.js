@@ -2,7 +2,7 @@
 import { aiReady, api, getLLM, state, streamChat } from "./api.js";
 import { renderAssistant, renderPending, renderUser } from "./answer.js";
 import { icon } from "./icons.js";
-import { $, debounce, el, recencyGroup, toast } from "./util.js";
+import { $, $$, debounce, el, recencyGroup, toast } from "./util.js";
 import { releaseDetached } from "./answer.js";
 import { cancelAllVoice, getVoice, VoiceInput } from "./voice.js";
 
@@ -98,7 +98,15 @@ function scrollToEnd() {
   requestAnimationFrame(() => { thread.scrollTop = thread.scrollHeight; });
 }
 
+function foldOpenQuestion(text) {
+  // The question card just before a new user message has been answered: show it as a one-line summary.
+  const cards = $$(".ask:not(.answered)", inner);
+  const last = cards[cards.length - 1];
+  if (last && last._answered) last._answered(text);
+}
+
 function append(msg) {
+  if (msg.role === "user") foldOpenQuestion(msg.content);
   const node = msg.role === "user" ? renderUser(msg, { onEdit: editQuestion }) : renderAssistant(msg);
   inner.append(node);
   if (msg.role === "user" && msg.unanswered) inner.append(unansweredNote(msg));
@@ -247,6 +255,7 @@ async function ask(text) {
   if (voice && voice.state === "listening") voice.stop();
   const view = chat.view;
   if (!chat.id) inner.replaceChildren();
+  foldOpenQuestion(text);
   const userNode = renderUser({ id: "", kind: "question", content: text }, { onEdit: editQuestion });
   inner.append(userNode);
   const pending = renderPending();
@@ -280,6 +289,8 @@ async function ask(text) {
         } else if (ev.type === "step") {
           pending.step(ev.text);
           if (here()) scrollToEnd();
+        } else if (ev.type === "progress") {
+          pending.progress(ev);
         } else if (ev.type === "message") {
           got = true;
           pending.done();
@@ -334,6 +345,15 @@ export function initChat() {
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     if (chat.running) stop(); else submit();
+  });
+  // A clicked choice (another reading of a question, or an option of a clarifying question) is asked like a typed one,
+  // in the same conversation, so the earlier turns stay in context.
+  document.addEventListener("ipdr:ask", async (e) => {
+    const question = ((e.detail && e.detail.question) || "").trim();
+    if (!question) { input.focus(); return; }
+    if (chat.running) { toast("Wait for the current answer to finish."); return; }
+    if (!canAsk(question)) return;
+    await ask(question);
   });
   input.addEventListener("input", autosize);
   input.addEventListener("keydown", (e) => {

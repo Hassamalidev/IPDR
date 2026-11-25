@@ -276,6 +276,24 @@ def _app_spellings() -> dict[str, str]:
     return out
 
 
+def _stored_label_words() -> frozenset:
+    """Every stored app_label in lower case (with and without its _suffix), from the value catalogue and the
+    dictionary's background labels."""
+    words = set()
+    try:
+        from . import catalog
+        words |= {str(v).lower() for v, _ in (catalog.load().get("app_label") or [])}
+    except Exception:
+        pass
+    try:
+        from . import dictionary
+        words |= {g.lower() for g in dictionary.base().get("value_lists", {}).get("generic_labels", {}).get("list", [])}
+    except Exception:
+        pass
+    words |= {w.split("_")[0] for w in list(words)}
+    return frozenset(words)
+
+
 def apps_in(text: str) -> list[str]:
     return list(_apps_in(_norm(text)))
 
@@ -290,8 +308,10 @@ def _apps_in(t: str) -> tuple:
             found.append(name)
     long_names = [n for n in app_names() if len(n) >= 6]
     known = _known_words()
+    stored = _stored_label_words()
     for w in t.split():
-        if len(w) < 6 or w in app_names() or w in known or any(w in n or n in w for n in found):
+        # A word that IS a stored label (googleapi, amazons3) is not a typo of another app (googlemap).
+        if len(w) < 6 or w in app_names() or w in known or w in stored or any(w in n or n in w for n in found):
             continue
         hit = difflib.get_close_matches(w, long_names, n=1, cutoff=0.88)
         if hit and w in hit[0] and not hit[0].startswith(w):

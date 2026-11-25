@@ -313,7 +313,8 @@ def entities(question: str) -> list[Entity]:
 
     for key in sorted(ix["places"], key=len, reverse=True):
         if (f"{key} pakistan" in ix["server_places"] and re.search(
-                rf" (servers?|hosted|hosting|located|based|datacenters?|data centers?)( \w+){{0,2}} (in|at|from) "
+                # "servers in / at Karachi" is where the servers are; "servers from Karachi" is traffic FROM Karachi
+                rf" (servers?|hosted|hosting|located|based|datacenters?|data centers?)( \w+){{0,2}} (in|at) "
                 rf"{re.escape(key)} ", text)):
             continue
         if _found(key, text) and take(key):
