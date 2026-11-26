@@ -17,7 +17,8 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import agent, catalog, charts, context, dictionary, explore, llm, progress, retrieval, sql_guard, store, voice
+from . import (agent, catalog, charts, context, dictionary, explore, llm, progress, retrieval, sql_guard, store, voice,
+               warmup)
 from .config import ROOT, settings
 from .db import QueryError, db
 
@@ -32,6 +33,7 @@ async def lifespan(_app: FastAPI):
     store.init()
     retrieval.seed_builtin_examples()
     catalog.warm()
+    warmup.keep_warm(lambda: bool(_ACTIVE))
     yield
 
 
@@ -271,6 +273,7 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
             if earlier:
                 ans.steps.insert(0, f"Answering your earlier question: “{earlier}”")
             seconds = agent.elapsed(started)
+            warmup.note_used()
             plan = ans.plan
             if ans.result is None:
                 kind = plan["status"]
@@ -381,6 +384,8 @@ def conclude(mid: str, body: ConcludeBody, x_llm_key: str | None = Header(defaul
         out = agent.conclude(msg["data"], _question_for(msg), cfg)
     except (llm.LLMError, agent.AgentError) as e:
         return JSONResponse({"error": str(e)}, status_code=502)
+    finally:
+        warmup.warm_later("after a conclusion")  # its different prompt replaced the cached data guide
     store.update_message_data(mid, conclusion=out)
     _audit(event="conclude", message=mid, headline=out.get("headline"), provider=cfg.provider, model=cfg.model)
     return out

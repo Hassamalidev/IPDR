@@ -268,7 +268,9 @@ def test_background_traffic_in_top_apps_is_sent_back(monkeypatch):
     monkeypatch.setattr(agent, "db", DB())
     ans = agent.answer("most used apps in karachi on 5 nov", [], LLMConfig(provider="anthropic", model="m"), RANGE, lambda t: None)
     assert ans.result.rows == [["TikTok", 9]]
-    assert "background traffic (SSL)" in s.tool_results[0][0][1]
+    # 2026-11-26: the exclusion is added in code and the query run again, without another model round
+    assert "app_label NOT IN ('SSL'" in ans.sql and "Leaving out background traffic" in ans.steps
+    assert ans.usage["turns"] == 1
 
 
 def test_extra_other_bucket_is_flagged():

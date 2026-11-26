@@ -259,7 +259,8 @@ value_lists:
     note: >
       Background or infrastructure traffic, not an app a person chooses to open. Leave these out of
       "most used app" style rankings by default and say so in the assumptions. Include them when
-      the user asks about all traffic, a specific one of them, or data volume in total.
+      the user asks about all traffic, a specific one of them, or data volume in total. Write the
+      exclusion as app_label NOT IN BACKGROUND_LABELS (the system fills in this list); do not type the list.
     list: [SSL, QUIC_AwareData, GoogleAPI, Google_Common, Google_Common_Login, Google_Common_Upload,
            Google_Gstatic, Crashlytics, Amazon_SSL, AmazonS3, Aliyun, Apple_Service, GoogleAdsense,
            Vungle, Liftoff, QQ_Common_HTTP, Yandex_Common]
@@ -294,10 +295,7 @@ examples:
       WHERE start_time >= toUnixTimestamp('2026-10-31 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
         AND client_location = 'Karachi Pakistan'
-        AND app_label NOT IN ('SSL', 'QUIC_AwareData', 'GoogleAPI', 'Google_Common', 'Google_Common_Login',
-                              'Google_Common_Upload', 'Google_Gstatic', 'Crashlytics', 'Amazon_SSL', 'AmazonS3',
-                              'Aliyun', 'Apple_Service', 'GoogleAdsense', 'Vungle', 'Liftoff', 'QQ_Common_HTTP',
-                              'Yandex_Common')
+        AND app_label NOT IN BACKGROUND_LABELS
       GROUP BY app
       ORDER BY users DESC, connections DESC
       LIMIT 20
@@ -338,10 +336,7 @@ examples:
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
         AND loc ILIKE '%Model Town%' AND loc ILIKE '%Lahore%'
-        AND app_label NOT IN ('SSL', 'QUIC_AwareData', 'GoogleAPI', 'Google_Common', 'Google_Common_Login',
-                              'Google_Common_Upload', 'Google_Gstatic', 'Crashlytics', 'Amazon_SSL', 'AmazonS3',
-                              'Aliyun', 'Apple_Service', 'GoogleAdsense', 'Vungle', 'Liftoff', 'QQ_Common_HTTP',
-                              'Yandex_Common')
+        AND app_label NOT IN BACKGROUND_LABELS
       GROUP BY app
       ORDER BY users DESC, connections DESC
       LIMIT 20

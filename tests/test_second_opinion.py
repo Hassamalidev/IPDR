@@ -129,3 +129,14 @@ def test_only_risky_shapes_get_a_second_opinion(monkeypatch):
     assert agent.second_opinion_wanted("people who used netflix but not spotify", CFG)
     assert not agent.second_opinion_wanted("top apps in karachi yesterday", CFG)
     assert not agent.second_opinion_wanted("daily youtube users in lahore last week", CFG)
+
+
+def test_warmup_only_for_self_hosted_default(monkeypatch):
+    import dataclasses
+    from ipdr import warmup
+    monkeypatch.setattr(warmup, "settings", dataclasses.replace(warmup.settings, default_provider="anthropic",
+                                                                default_base_url=""))
+    assert not warmup.enabled() and warmup.warm("test") == {}
+    monkeypatch.setattr(warmup, "settings", dataclasses.replace(warmup.settings, default_provider="ollama",
+                                                                default_base_url="http://x/v1"))
+    assert warmup.enabled()
