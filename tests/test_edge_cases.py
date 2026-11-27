@@ -223,7 +223,7 @@ def test_clarify_after_a_failed_lookup_is_sent_back(monkeypatch):
     monkeypatch.setattr(agent, "db", FakeDB())
     ans = agent.answer("karachi me sb se zyada kon si app use hoti hai on 5 nov", [], LLMConfig(provider="anthropic", model="m"), RANGE, lambda t: None)
     assert ans.result is not None
-    assert "client_location = 'Karachi Pakistan'" in s.tool_results[0][0][1]
+    assert "endsWith(loc, ', Karachi Pakistan')" in s.tool_results[0][0][1]
 
 
 def test_real_ambiguity_may_still_ask():

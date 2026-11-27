@@ -109,7 +109,7 @@ def test_second_refusal_on_a_concept_question_is_answered_by_the_system(monkeypa
     steps = []
     ans = agent.answer("gandi videos kon zyada dekhta hai lahore me", [], LLMConfig(provider="ollama", model="m"), RNG, steps.append)
     assert ans.result is not None and ans.result.rows[0][0] == "Xhamster"
-    assert "'Xhamster'" in fake.queries[-1] and "client_location = 'Lahore Pakistan'" in fake.queries[-1]
+    assert "'Xhamster'" in fake.queries[-1] and "endsWith(loc, ', Lahore Pakistan')" in fake.queries[-1]
     assert "2026-11-03" in fake.queries[-1] and "2026-11-10" in fake.queries[-1]
     assert ans.plan["understood"] == "Which adult content apps were used the most in Lahore from 3 Nov to 9 Nov 2026?"
     assert any("standard ranking" in st for st in steps)
@@ -172,7 +172,7 @@ def test_count_question_fallback_gives_one_total(monkeypatch):
     steps = []
     ans = agent.answer("how many ppl used tiktok in isb last 3 days", [], LLMConfig(provider="ollama", model="m"), RNG, steps.append)
     sql = fake.queries[-1]
-    assert "GROUP BY" not in sql and "client_location = 'Islamabad Pakistan'" in sql and "2026-11-07" in sql
+    assert "GROUP BY" not in sql and "endsWith(loc, ', Islamabad Pakistan')" in sql and "2026-11-07" in sql
     assert ans.plan["understood"] == "How many people used TikTok in Islamabad from 7 Nov to 9 Nov 2026?"
     assert any("standard count" in st for st in steps)
     assert "Islamabad Pakistan" in s.tool_results[0][0][1]

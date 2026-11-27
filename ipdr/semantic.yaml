@@ -9,14 +9,14 @@ engine_notes: >
 grain: >
   One row = one network flow (a connection) made by one subscriber (mobile or fixed-line / broadband) to one
   server. It is not one row per user or per session. Count users with the users metric (identified
-  subscribers), never count(). One identified subscriber has one ISP (client_asn), one address (loc), one
-  city (client_location) and one IP (client_ip) per day, so any(...) gives them per subscriber.
+  subscribers), never count(). One identified subscriber has one ISP (client_asn), one address (loc, whose last
+  part is the city) and one IP (client_ip) per day, so any(...) gives them per subscriber.
 
 data_model:
   subscriber: >
     An identified person or account: subscriber_id without '_'. About 120,000 of them, the SAME ones every
     day (each is active every day, ~200 connections and ~70 apps a day, median ~20 MB a day). Each has exactly
-    one ISP (client_asn), one address (loc + geo), one city (client_location) and one fixed IP (client_ip,
+    one ISP (client_asn), one address (loc + geo; the city is the last part of loc) and one fixed IP (client_ip,
     never shared). Mobile numbers (92...) also have one SIM (imsi, 1:1, with mnc and usr_loc_info) and a
     handset (imei; 3.8% of handsets are used by more than one subscriber), and a serving cell (cid, lac).
   unidentified_record: >
@@ -41,10 +41,12 @@ data_model:
   network: >
     client_asn = the subscriber's ISP (98% filled). mcc/mnc = SIM operator (mobile numbers only).
   place: >
-    client_location = city ('<City> Pakistan'; 'Pakistan' = unknown city; 'Punjab Pakistan', 'Sindh Pakistan',
-    'Khyber Pakhtunkhwa Pakistan' = province only; a few foreign places). client_geo = that city's centre (one
-    point per city). loc = the subscriber's address, always 4 parts '<House N | Cell site N>, <Street N |
-    Road>, <Area>, <City> Pakistan'; geo = its coordinates. Areas and roads repeat in every city.
+    Every place comes from loc (team decision; client_location and client_geo are NEVER used). loc = the
+    subscriber's address, always 4 parts '<House N | Cell site N>, <Street N | Road>, <Area>, <City> Pakistan';
+    geo = its coordinates. The city is the last part, splitByString(', ', loc)[-1] ('Lahore Pakistan';
+    'Pakistan' = unknown city; 'Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan' = province
+    only; a few foreign places). One city: endsWith(loc, ', Lahore Pakistan'). loc is empty on unidentified
+    records, so a place never includes them. Areas and roads repeat in every city.
   blocking: block_type > 0 = blocked by the firewall (see the column).
   probe: cap_ip = the capture probe that recorded the row (55 probes, each sees every city). Not a place.
   time_pattern: >
@@ -74,15 +76,15 @@ question_guide:
     app + calls / call minutes / voice: the app's call label only (WhatsApp_VoIP, IMO_VoIP, SnapChat_VoIP)
     first seen / last seen / kab: min(start_time) / max(end_time), shown with toDateTime(..., 'Asia/Karachi')
     who / which users / kis ne: list of identified subscribers
-    where / which city / kahan: GROUP BY client_location (or loc for addresses)
+    where / which city / kahan: GROUP BY splitByString(', ', loc)[-1] AS city with loc != '' (or loc itself for addresses)
     blocked / band / ban: block_type > 0
     share of blocked / blocked share: 100 * countIf(block_type > 0) / count() (block_type is a code - never sum it)
     share of THEIR own traffic that is upload (per city, per app): sum(c2s_byte_num) / sum(c2s_byte_num + s2c_byte_num) per group, not OVER ()
     same phone / same handset / same device as <number>: same imei - imei IN (SELECT imei ... WHERE that number AND imei != '') AND not that number
     IPv6 / IPv4 subscribers: position(client_ip, ':') > 0 / = 0 (the subscriber's address, not server_ip)
     north / south / latitude / east / west / longitude: geo is 'lon,lat' - lat = toFloat64OrNull(splitByChar(',', geo)[2]), lon = [1]
-    connections from abroad / foreign places users come from: client_location (not ending in 'Pakistan', not ''); server_location is where servers are
-    only the province is known: client_location IN ('Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan')
+    connections from abroad / foreign places users come from: loc != '' AND NOT endsWith(splitByString(', ', loc)[-1], 'Pakistan'); server_location is where servers are
+    only the province is known: splitByString(', ', loc)[-1] IN ('Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan')
     account codes (not phone numbers): position(subscriber_id, '_') = 0 AND NOT match(subscriber_id, '^(92[0-9]{10}|03[0-9]{9})$')
     a named category (Streaming category, Game category, IM category): app_category = '<name>' (every app in it)
     ports: Apple push = server_port 5223, Android push = 5228, IMAP over SSL = 993, DNS over TLS = 853, source port = client_port
@@ -143,19 +145,23 @@ metrics:
 
 location:
   summary: >
-    There are two different location sources with very different coverage. Pick by the level the
-    user asks for and always say which one you used.
+    Every place comes from loc (team decision 2026-11-27). Never use client_location or client_geo. loc is
+    empty on unidentified records ('<ip>_<port>', about half of all rows), so any answer about a place
+    (a city, an area, a cell) covers identified subscribers' traffic only. Say so as a Coverage assumption.
+    "In Pakistan" / the whole country = no place filter at all (every record).
   city_level:
-    column: client_location
+    expression: "splitByString(', ', loc)[-1] (the last part of loc)"
     format: "'<City> Pakistan', e.g. 'Karachi Pakistan', 'Lahore Pakistan', 'Islamabad Pakistan'"
-    coverage: Every row. About 165 values.
+    filter_one_city: "endsWith(loc, ', Lahore Pakistan')"
+    filter_several: "splitByString(', ', loc)[-1] IN ('Karachi Pakistan', 'Lahore Pakistan')"
+    group_by_city: "splitByString(', ', loc)[-1] AS city ... WHERE loc != '' ... GROUP BY city"
+    coverage: Identified subscribers only (loc is empty on unidentified records). About 155 values.
     caveats:
-      - Values 'Pakistan' and 'Punjab Pakistan' mean the city is unknown. Leave them out of city rankings.
-      - client_geo holds the city centre as 'lon,lat'.
-    use_for: Cities, and the country as a whole.
+      - "'Pakistan' alone and 'Punjab Pakistan' mean the city is unknown. Leave them out of city rankings."
+    use_for: Cities. For the country as a whole use no place filter.
   street_or_cell_level:
     columns:
-      loc: "The subscriber's ADDRESS: a house address 'House 1368, Street 7, Model Town, Rawalpindi Pakistan' (fixed line) or the serving cell site 'Cell site 32, Link Road, Scheme 1, Karachi Pakistan' (mobile). Its city always equals client_location."
+      loc: "The subscriber's ADDRESS: a house address 'House 1368, Street 7, Model Town, Rawalpindi Pakistan' (fixed line) or the serving cell site 'Cell site 32, Link Road, Scheme 1, Karachi Pakistan' (mobile). Its last part is the city."
       geo: "'lon,lat' of that address. lon = toFloat64OrNull(splitByChar(',', geo)[1]), lat = toFloat64OrNull(splitByChar(',', geo)[2])"
       cid: Cell ID (mobile numbers only). NOT unique on its own - the same cid exists in different location areas, so a cell is (lac, cid) together - GROUP BY lac, cid.
       lac: Location area code (mobile numbers only). imei, imsi, lac and cid are blank on some rows of a mobile subscriber - read them with anyIf(imei, imei != '') and filter imei != '' in lookups.
@@ -205,8 +211,8 @@ columns:
   imei: Handset identity (String, 15 digits). Mobile numbers only; sometimes empty on a record.
   client_ip: Subscriber's IP (carrier-grade NAT 100.64.x.x or IPv6). One identified subscriber has one IP a day.
   client_port: Subscriber-side port.
-  client_location: City of the subscriber, see location.city_level.
-  client_geo: City centre 'lon,lat'.
+  client_location: NEVER USE (team decision). The city is the last part of loc, see location.city_level.
+  client_geo: NEVER USE. Coordinates are in geo (of the address in loc).
   client_asn: "The subscriber's ISP / network provider, e.g. 'Pakistan Telecommunication Company Limited' (PTCL), 'Nayatel Pvt Ltd', 'CMPak Limited' (Zong). See network.isp and isp_names."
   server_ip: Server IP address.
   server_port: Server port (443 = HTTPS, 80 = HTTP).
@@ -271,21 +277,21 @@ query_rules:
   - Aggregate in SQL. Return at most a few hundred rows; rankings normally return the top 20.
   - Give every computed column a short snake_case alias (users, connections, volume_gb, day, hour_of_day, city, app).
   - Order the result the way it should be read (rankings by the measure descending, time ascending).
-  - Volume and connections of apps, places, ISPs, websites or times count EVERY record. Never add position(subscriber_id, '_') = 0 to the WHERE clause for them (it drops half of all traffic); the users measure already leaves unidentified records out. Use that WHERE condition only for lists of people and per-user values (data per user = identified traffic / users).
+  - Volume and connections of apps, ISPs, websites or times count EVERY record (places come from loc, so they cover identified subscribers only). Never add position(subscriber_id, '_') = 0 to the WHERE clause for them (it drops half of all traffic); the users measure already leaves unidentified records out. Use that WHERE condition only for lists of people and per-user values (data per user = identified traffic / users).
   - A share or percentage keeps the WHOLE in the WHERE clause and puts the part in the numerator - 100 * sumIf(c2s_byte_num + s2c_byte_num, client_asn IN ('CMPak Limited')) / sum(c2s_byte_num + s2c_byte_num). Filtering the WHERE to the part gives 100%.
   - Questions with total, how much or how many and no per / by / each / which ask for ONE row, with no GROUP BY.
-  - City rankings leave out values that are not a city - client_location NOT IN ('Pakistan', 'Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan', '').
+  - City rankings group by splitByString(', ', loc)[-1] AS city with loc != '' and leave out values that are not a city - splitByString(', ', loc)[-1] NOT IN ('Pakistan', 'Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan').
   - A breakdown by ISP groups by brand (isp_names: breakdown by ISP), so PTCL's three stored names and Jazz's two are one row each.
   - Pick the unit that fits the size, so values never show as 0.00 - GB for a city or an app over days, MB for one subscriber, KB for one website per person. ORDER BY the unrounded expression (sum(c2s_byte_num + s2c_byte_num)), never a rounded alias, or small values tie and the order is arbitrary.
   - For time series, the time column comes first, then an optional breakdown column (at most 8 values), then the measure.
   - For maps, return lon and lat columns as Float64 plus a label column and one measure.
-  - Use ILIKE for text matching on loc, requested_server and server_asn. Use exact = or IN for app_label, app_category, client_location and client_asn after you have checked the values (isp_names or find_values).
+  - Use ILIKE for text matching on loc, requested_server and server_asn. Use exact = or IN for app_label, app_category and client_asn (and endsWith(loc, ', <City> Pakistan') for a city) after you have checked the values (isp_names or find_values).
   - Return subscriber lists (subscriber_id, imsi, imei) only when the question asks for people ("top users", "who used", "which numbers") or about specific subscribers; then only identified ones (position(subscriber_id, '_') = 0).
   - Rankings of websites leave out records with no hostname (requested_server != ''); rankings of ISPs leave out client_asn = ''.
 
 examples:
   - question: Most used apps in Karachi in the last 10 days
-    notes: City level, so client_location. Generic labels excluded. Data ends 10 Nov, so the last 10 full days are 31 Oct to 9 Nov.
+    notes: City level, so the city from loc. Generic labels excluded. Data ends 10 Nov, so the last 10 full days are 31 Oct to 9 Nov.
     sql: |
       SELECT app_label AS app,
              uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,
@@ -294,7 +300,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-10-31 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Karachi Pakistan'
+        AND endsWith(loc, ', Karachi Pakistan')
         AND app_label NOT IN BACKGROUND_LABELS
       GROUP BY app
       ORDER BY users DESC, connections DESC
@@ -308,7 +314,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-01 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-08 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Lahore Pakistan'
+        AND endsWith(loc, ', Lahore Pakistan')
         AND app_label LIKE 'TikTok%'
       GROUP BY day
       ORDER BY day
@@ -374,13 +380,13 @@ examples:
   - question: Compare WhatsApp, TikTok and Facebook users across Karachi, Lahore and Islamabad (5 November)
     notes: Two categories and one measure, so the result suits a grouped bar or a heatmap.
     sql: |
-      SELECT replaceOne(client_location, ' Pakistan', '') AS city,
+      SELECT replaceOne(splitByString(', ', loc)[-1], ' Pakistan', '') AS city,
              multiIf(app_label LIKE 'TikTok%', 'TikTok', app_label = 'WhatsAPP', 'WhatsApp', 'Facebook') AS app,
              uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-05 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-06 00:00:00', 'Asia/Karachi')
-        AND client_location IN ('Karachi Pakistan', 'Lahore Pakistan', 'Islamabad Pakistan')
+        AND splitByString(', ', loc)[-1] IN ('Karachi Pakistan', 'Lahore Pakistan', 'Islamabad Pakistan')
         AND (app_label LIKE 'TikTok%' OR app_label IN ('WhatsAPP', 'Facebook'))
       GROUP BY city, app
       ORDER BY city, users DESC
@@ -395,7 +401,7 @@ examples:
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
         AND position(subscriber_id, '_') = 0
-        AND client_location = 'Islamabad Pakistan'
+        AND endsWith(loc, ', Islamabad Pakistan')
         AND client_asn IN ('Nayatel Pvt Ltd')
         AND app_label IN ('WhatsAPP', 'WhatsAPP_Web', 'WhatsApp_Login', 'WhatsApp_VoIP')
       GROUP BY subscriber_id
@@ -408,7 +414,7 @@ examples:
       SELECT subscriber_id,
              arrayStringConcat(arraySort(groupUniqArrayIf(loc, loc != '')), ' | ') AS address,
              arrayStringConcat(arraySort(groupUniqArrayIf(client_asn, client_asn != '')), ' | ') AS isp,
-             arrayStringConcat(arraySort(groupUniqArrayIf(client_location, client_location != '')), ' | ') AS city,
+             arrayStringConcat(arraySort(groupUniqArrayIf(splitByString(', ', loc)[-1], loc != '')), ' | ') AS city,
              arrayStringConcat(arraySort(groupUniqArrayIf(geo, geo != '')), ' | ') AS geo
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
@@ -426,7 +432,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Lahore Pakistan'
+        AND endsWith(loc, ', Lahore Pakistan')
         AND client_asn != ''
       GROUP BY isp
       ORDER BY users DESC, connections DESC
@@ -549,7 +555,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Karachi Pakistan'
+        AND endsWith(loc, ', Karachi Pakistan')
         AND client_asn != ''
       GROUP BY isp
       ORDER BY sum(c2s_byte_num + s2c_byte_num) DESC
@@ -624,7 +630,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Lahore Pakistan'
+        AND endsWith(loc, ', Lahore Pakistan')
         AND app_label IN ('Youtube_QUIC_Video', 'Youtube_SSL_Video', 'Youtube_NonHTTP_Video', 'Youtube_Others', 'Youtube_Upload', 'YouTubeMusic')
         AND position(subscriber_id, '_') = 0
       GROUP BY day
@@ -668,7 +674,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Islamabad Pakistan'
+        AND endsWith(loc, ', Islamabad Pakistan')
         AND loc != ''
       GROUP BY area
       ORDER BY users DESC, connections DESC
@@ -676,7 +682,7 @@ examples:
   - question: Night-time (00:00-06:00) users of dating apps by city last week
     notes: Night is an hour filter on Pakistan time, not a period.
     sql: |
-      SELECT replaceOne(client_location, ' Pakistan', '') AS city,
+      SELECT replaceOne(splitByString(', ', loc)[-1], ' Pakistan', '') AS city,
              uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,
              count() AS connections
       FROM wms_dist.ntc_ssl_log
@@ -684,7 +690,7 @@ examples:
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
         AND toHour(toDateTime(start_time, 'Asia/Karachi')) < 6
         AND app_label IN ('Tinder', 'Badoo', 'Jaumo', 'Grindr', 'Blued', 'HeeSay', 'SayHi', 'Chamet')
-        AND client_location NOT IN ('Pakistan', 'Punjab Pakistan', '')
+        AND loc != '' AND splitByString(', ', loc)[-1] NOT IN ('Pakistan', 'Punjab Pakistan', '')
       GROUP BY city
       ORDER BY users DESC, connections DESC
       LIMIT 20
@@ -722,15 +728,15 @@ examples:
 
   - question: How many users were connecting from foreign locations yesterday
     notes: >
-      Outside Pakistan = a known client_location that does not end in 'Pakistan'. Keep client_location != '':
+      Outside Pakistan = a city (last part of loc) that does not end in 'Pakistan'. Keep loc != '':
       a negative pattern is also true for records with no location, which are not foreign.
     sql: |
       SELECT uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-09 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location != ''
-        AND NOT endsWith(client_location, 'Pakistan')
+        AND loc != ''
+        AND NOT endsWith(splitByString(', ', loc)[-1], 'Pakistan')
 
   - question: Top 10 cells by number of users in Lahore last week
     notes: A cell is (lac, cid); the same cid exists in several location areas, so group by both.
@@ -741,7 +747,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND client_location = 'Lahore Pakistan'
+        AND endsWith(loc, ', Lahore Pakistan')
         AND cid != ''
       GROUP BY lac, cid
       ORDER BY users DESC, connections DESC

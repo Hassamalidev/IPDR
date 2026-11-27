@@ -21,7 +21,7 @@ from .db import QueryResult
 
 # Preferred split columns: the high-cardinality ones that make a GROUP BY big.
 _PREFERRED = ["subscriber_id", "log_id", "client_ip", "imei", "imsi", "server_ip", "requested_server", "loc", "geo",
-              "usr_loc_info", "cid", "lac", "client_port", "server_port", "cap_ip", "client_location",
+              "usr_loc_info", "cid", "lac", "client_port", "server_port", "cap_ip",
               "server_location", "server_asn", "client_asn", "app_label", "app_category", "mcc", "mnc"]
 _HIDDEN = "__ipdr_k"
 

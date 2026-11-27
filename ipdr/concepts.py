@@ -121,6 +121,16 @@ def prompt_block() -> str:
     return "\n".join(lines)
 
 
+# Location comes from loc only (team decision 2026-11-27; client_location is never used). loc is always 4 parts,
+# '<House N | Cell site N>, <Street | Road>, <Area>, <City> Pakistan'; its last part is the city value.
+LOC_CITY = "splitByString(', ', loc)[-1]"
+
+
+def city_filter(stored: str) -> str:
+    """WHERE condition for one stored city value, e.g. 'Lahore Pakistan'."""
+    return "endsWith(loc, ', " + stored.replace("'", "\\'") + "')"
+
+
 CITIES = ["Karachi", "Lahore", "Islamabad", "Rawalpindi", "Faisalabad", "Multan", "Peshawar", "Quetta", "Gujranwala",
           "Sialkot", "Hyderabad", "Sargodha", "Bahawalpur", "Sukkur", "Abbottabad", "Mardan", "Gujrat", "Sahiwal",
           "Larkana", "Sheikhupura", "Jhang", "Rahim Yar Khan", "Okara", "Dera Ghazi Khan", "Mirpur Khas", "Kasur"]
@@ -327,7 +337,7 @@ def ranking_sql(key: str, start: str, end_exclusive: str, city: str | None = Non
     name = c["key"].replace("_", " ")
     app = (f"if(app_label IN {sql_list(key)}, app_label, 'Other {name} sites')" if c["hosts"] else "app_label")
     match_ = f"(app_label IN {sql_list(key)}" + (f" OR match(requested_server, '{c['hosts']}'))" if c["hosts"] else ")")
-    where_city = f"\n  AND client_location = '{city} Pakistan'" if city else ""
+    where_city = f"\n  AND {city_filter(city + ' Pakistan')}" if city else ""
     return (f"SELECT {app} AS app,\n"
             f"       uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,\n"
             f"       count() AS connections,\n"
@@ -344,7 +354,7 @@ def total_sql(key: str, start: str, end_exclusive: str, city: str | None = None,
     c = catalogue()[key]
     name = c["key"].replace("_", " ")
     match_ = f"(app_label IN {sql_list(key)}" + (f" OR match(requested_server, '{c['hosts']}'))" if c["hosts"] else ")")
-    where_city = f"\n  AND client_location = '{city} Pakistan'" if city else ""
+    where_city = f"\n  AND {city_filter(city + ' Pakistan')}" if city else ""
     return (f"SELECT '{name}' AS app_group,\n"
             f"       uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,\n"
             f"       count() AS connections,\n"

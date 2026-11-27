@@ -165,9 +165,9 @@ def test_record_sql_is_parameterised():
 
 @pytest.mark.parametrize("text,expected", [
     ("0325-3047295", [("subscriber_id", "in", "923253047295, 03253047295")]),
-    ("tiktok karachi", [("client_location", "eq", "Karachi Pakistan"), ("app_group", "eq", "tiktok")]),
-    ("snapchat in lahore", [("client_location", "eq", "Lahore Pakistan"), ("app_label", "in", "SnapChat, SnapChat_VoIP")]),
-    ("adult sites isb", [("client_location", "eq", "Islamabad Pakistan"), ("app_group", "eq", "adult_content")]),
+    ("tiktok karachi", [("city", "eq", "Karachi Pakistan"), ("app_group", "eq", "tiktok")]),
+    ("snapchat in lahore", [("city", "eq", "Lahore Pakistan"), ("app_label", "in", "SnapChat, SnapChat_VoIP")]),
+    ("adult sites isb", [("city", "eq", "Islamabad Pakistan"), ("app_group", "eq", "adult_content")]),
     ("100.67.126.11", [("client_ip", "eq", "100.67.126.11")]),
     ("142.251.15.1", [("server_ip", "eq", "142.251.15.1")]),
     ("facebook.com", [("requested_server", "contains", "facebook.com")]),

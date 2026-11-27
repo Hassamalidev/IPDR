@@ -178,7 +178,7 @@ def test_names_and_period_are_resolved_in_code():
     from tests.test_agent_loop import RANGE
     got = agent.resolved_names("gandi videos kon zyada dekhta hai lahore me last week", RANGE)
     text = " ".join(got)
-    assert "client_location = 'Lahore Pakistan'" in text and "'Xhamster'" in text and "requested_server" in text
+    assert "endsWith(loc, ', Lahore Pakistan')" in text and "'Xhamster'" in text and "requested_server" in text
     assert "2026-11-03 00:00:00" in text and "2026-11-10 00:00:00" in text
     assert any(r.startswith("snapchat (app") for r in agent.resolved_names("snapchat users", RANGE))
 

@@ -97,4 +97,11 @@ def similar(question: str, k: int = 4) -> list[dict]:
         score = sum(math.log(1 + n / df[t]) for t in overlap) / math.sqrt(len(d) or 1)
         scored.append((score, e))
     scored.sort(key=lambda s: s[0], reverse=True)
-    return [e for _, e in scored[:k]]
+    # Saved examples may predate the team decision to read every place from loc (2026-11-27): show them the way the
+    # app would run them now, so they never teach client_location.
+    from .agent import fix_location_column
+    out = []
+    for _, e in scored[:k]:
+        fixed = fix_location_column(e.get("sql") or "")
+        out.append({**e, "sql": fixed} if fixed else e)
+    return out

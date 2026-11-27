@@ -39,6 +39,7 @@ class Entity:
 
 
 def _query_catalogue() -> dict:
+    from . import concepts
     from .db import db
     last = db.data_range().get("last_full_day")
     if not last:
@@ -54,7 +55,8 @@ def _query_catalogue() -> dict:
 
     return {
         "built": time.time(),
-        "client_location": col("client_location"),
+        # city values (kept under this key): the last part of loc; client_location itself is never used
+        "client_location": col(concepts.LOC_CITY, "loc != ''"),
         "client_asn": col("client_asn"),
         "server_asn": col("server_asn"),
         "server_location": col("server_location"),
@@ -199,6 +201,14 @@ def _found(key: str, text: str) -> bool:
     return f" {key} " in text or (" " in key and f" {key.replace(' ', '')} " in text)
 
 
+def _city_sql(values: list[str]) -> str:
+    """Filter for stored city values, read from loc (client_location is never used)."""
+    from . import concepts
+    if len(values) == 1:
+        return concepts.city_filter(values[0])
+    return f"{concepts.LOC_CITY} IN ({_sql_list(values)})"
+
+
 def _sql_list(values: list[str]) -> str:
     return ", ".join("'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'" for v in values)
 
@@ -320,12 +330,11 @@ def entities(question: str) -> list[Entity]:
         if _found(key, text) and take(key):
             vals = ix["places"][key]
             name = vals[0].rsplit(" Pakistan", 1)[0]
-            out.append(Entity("city", name, f"client_location = {_sql_list(vals)}" if len(vals) == 1
-                              else f"client_location IN ({_sql_list(vals)})", vals))
+            out.append(Entity("city", name, _city_sql(vals), vals))
     for short, full in concepts._CITY_SHORT.items():
         if f" {short} " in text and not any(e.kind == "city" and e.name == full for e in out):
             v = f"{full} Pakistan"
-            out.append(Entity("city", full, f"client_location = '{v}'", [v]))
+            out.append(Entity("city", full, _city_sql([v]), [v]))
     early_cue = re.sub(r" (?:mobile )?country codes? ", " ", text)
     servers_asked = bool(_SERVER_CUE.search(early_cue))
     for key, vals in sorted(ix["foreign"].items(), key=lambda kv: -len(kv[0])):
@@ -340,13 +349,13 @@ def entities(question: str) -> list[Entity]:
                                       note="where the servers are (server_location)"))
                 break
             if len(k) >= 4 and _found(k, text) and take(k):
-                out.append(Entity("place", vals[0], f"client_location = {_sql_list(vals)}", vals,
-                                  note="a subscriber location outside Pakistan (client_location)"))
+                out.append(Entity("place", vals[0], _city_sql(vals), vals,
+                                  note="a subscriber location outside Pakistan (last part of loc)"))
                 break
     for key, vals in ix["regions"].items():
         if _found(key, text) and take(key):
-            out.append(Entity("region", key.title(), f"client_location = {_sql_list(vals)}", vals, sure=False,
-                              note="client_location holds the province itself only when the city is unknown; for the "
+            out.append(Entity("region", key.title(), _city_sql(vals), vals, sure=False,
+                              note="loc ends with the province itself only when the city is unknown; for the "
                                    "whole province add its cities"))
     for key, v in ix["areas"].items():
         if _found(key, text) and take(key):
@@ -417,6 +426,7 @@ _DEMONYM = {"russia": "russian", "china": "chinese", "india": "indian", "germany
 
 
 def prompt_block() -> str:
+    from . import concepts
     data = load()
     if not data.get("client_location"):
         return ""
@@ -424,9 +434,9 @@ def prompt_block() -> str:
     top = [v for v, _ in data.get("client_location", [])[:40]]
     return "\n".join([
         "stored_values:  # from the data; other values: find_values",
-        f"  client_location ({len(data.get('client_location', []))} values, '<City> Pakistan'; 'Pakistan' = city "
-        f"unknown; 'Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan' = province only; a few foreign "
-        f"places): {', '.join(top)} ...",
+        f"  cities = last part of loc, {concepts.LOC_CITY} ({len(data.get('client_location', []))} values, "
+        f"'<City> Pakistan'; 'Pakistan' = city unknown; 'Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa "
+        f"Pakistan' = province only; a few foreign places; never use client_location): {', '.join(top)} ...",
         f"  loc areas (3rd part of every address): {', '.join(ix['areas'].values())}",
         f"  loc roads (2nd part of cell-site addresses): {', '.join(ix['roads'].values())}",
         f"  server countries (end of server_location): {', '.join(list(ix['countries'].values())[:30])} ...",

@@ -416,3 +416,34 @@ def test_people_lists_leave_out_unidentified_records():
     # a list of given numbers is left alone
     given = f"SELECT subscriber_id, any(loc) FROM {T} WHERE subscriber_id IN ('923001234567') GROUP BY subscriber_id"
     assert not agent.unidentified_in_list(given, res)
+
+
+# ---- team decision 2026-11-27: every place comes from loc, never client_location -----------------------------------
+
+def test_client_location_is_rewritten_to_loc():
+    f = agent.fix_location_column
+    assert f(f"SELECT count() FROM {T} WHERE {P} AND client_location = 'Karachi Pakistan'") == \
+        f"SELECT count() FROM {T} WHERE {P} AND endsWith(loc, ', Karachi Pakistan')"
+    out = f(f"SELECT client_location, count() AS c FROM {T} WHERE {P} AND client_location NOT IN ('Pakistan', '') "
+            "GROUP BY client_location ORDER BY c DESC")
+    assert "client_location" not in out
+    assert out.startswith("SELECT splitByString(', ', loc)[-1] AS city, count() AS c")
+    assert "loc != '' AND splitByString(', ', loc)[-1] NOT IN ('Pakistan', '')" in out
+    assert f(f"SELECT count() FROM {T} WHERE client_location != '' AND NOT endsWith(client_location, 'Pakistan')") == \
+        f"SELECT count() FROM {T} WHERE loc != '' AND NOT endsWith(splitByString(', ', loc)[-1], 'Pakistan')"
+    assert f(f"SELECT count() FROM {T} WHERE endsWith(loc, ', Lahore Pakistan')") is None
+
+
+def test_in_pakistan_is_the_whole_country_also_in_the_loc_form():
+    sql = f"SELECT count() FROM {T} WHERE {P} AND endsWith(loc, ', Pakistan')"
+    assert "loc" not in agent.fix_country_as_city("connections in pakistan yesterday", sql)
+
+
+def test_city_filters_suggested_to_the_ai_use_loc():
+    from ipdr import catalog, concepts
+    karachi = next(e for e in catalog.entities("top apps in karachi") if e.kind == "city")
+    assert karachi.sql == "endsWith(loc, ', Karachi Pakistan')"
+    assert catalog.prompt_block().replace("never use client_location", "").count("client_location") == 0
+    assert "client_location" not in concepts.ranking_sql("tiktok", "2026-11-01", "2026-11-02", "Lahore")
+    from ipdr import dictionary
+    assert "client_location" not in dictionary.string_columns() and "city" in dictionary.string_columns()

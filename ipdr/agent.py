@@ -44,8 +44,12 @@ _pool = ThreadPoolExecutor(max_workers=6)
 
 def _tool_find_values(column: str, search: str, data_range: dict) -> str:
     allowed = dictionary.string_columns()
+    if column in ("client_location", "client_geo"):
+        column = "city"          # location is read from loc only; the city is its last part
     if column not in allowed:
         return f"Column {column} cannot be searched. Searchable: {', '.join(allowed)}."
+    if column == "city":
+        return _find_city(search, data_range)
     day = data_range.get("last_full_day") or date.today().isoformat()
     ids = [e for e in _safe(catalog.entities, search) or [] if e.kind in ("imsi", "imei", "ip")
            or (e.kind == "subscriber" and column != "subscriber_id")]
@@ -89,18 +93,39 @@ def _tool_find_values(column: str, search: str, data_range: dict) -> str:
     return "\n".join(lines)
 
 
-_OTHER_COLUMNS = ["client_location", "client_asn", "app_label", "app_category", "loc", "server_asn", "requested_server",
+def _find_city(search: str, data_range: dict) -> str:
+    """City names, read from the last part of loc (the stored catalogue of them, then the data itself)."""
+    day = data_range.get("last_full_day") or date.today().isoformat()
+    pattern = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    sql = f"""
+        SELECT {concepts.LOC_CITY} AS value, count() AS rows
+        FROM {settings.full_table}
+        WHERE start_time >= toUnixTimestamp('{day} 00:00:00', '{settings.timezone}')
+          AND start_time <  toUnixTimestamp('{day} 00:00:00', '{settings.timezone}') + 86400
+          AND loc != '' AND {concepts.LOC_CITY} ILIKE {{pattern:String}}
+        GROUP BY value ORDER BY rows DESC LIMIT 25"""
+    res = db.cached_query(sql, max_rows=25, params={"pattern": pattern}, ttl=1800)
+    found = [v for v, _ in res.rows] or catalog.values_like("client_location", search)
+    if not found:
+        return (f"No city contains '{search}' on {day}. Try another spelling; neighbourhoods are inside loc "
+                "(loc ILIKE '%<area>%').")
+    return ("Cities (the last part of loc) matching '" + search + "': " + ", ".join(repr(v) for v in found)
+            + f". Filter one city with endsWith(loc, ', <value>'), several with {concepts.LOC_CITY} IN (...). "
+            "Never use client_location.")
+
+
+_OTHER_COLUMNS = ["city", "client_asn", "app_label", "app_category", "loc", "server_asn", "requested_server",
                   "server_location"]
 
 
 def _find_elsewhere(column: str, search: str, day: str, allowed: list[str]) -> str:
     city = concepts.city_in(search)
     if city:
-        return (f"'{search}' is a city: filter with client_location = '{city} Pakistan' (city level), or "
-                f"loc ILIKE '%{city}%' for cell-site addresses.")
+        return (f"'{search}' is a city: filter with {concepts.city_filter(city + ' Pakistan')} (the city is the last "
+                "part of loc).")
     pattern = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     for other in _OTHER_COLUMNS:
-        if other == column or other not in allowed:
+        if other == column or other not in allowed or other == "city":
             continue
         sql = f"""
             SELECT {other} AS value, count() AS rows
@@ -123,6 +148,7 @@ def _tool_run_sql(sql: str) -> str:
     sql = _safe(expand_macros, sql) or sql
     sql = _safe(fix_metrics_prefix, sql) or sql
     fixed = repair_measures(sql)
+    fixed = _safe(fix_location_column, fixed or sql) or fixed
     checked = sql_guard.check(fixed or sql, max_rows=1000)
     res = db.cached_query(checked, max_rows=1000)
     preview = {
@@ -137,8 +163,8 @@ def _tool_run_sql(sql: str) -> str:
         preview["note"] = "No rows. Check the names (find_values), the period and the filters."
     if fixed:
         preview["fixed_sql"] = fixed
-        preview["note_on_measures"] = ("users, connections and volume_gb are not columns. The system wrote them out for "
-                                       "you: use fixed_sql from now on.")
+        preview["note_on_measures"] = ("The system corrected the SQL (measure names written out, location read from "
+                                       "loc instead of client_location): use fixed_sql from now on.")
     return json.dumps(preview, default=str)
 
 
@@ -381,6 +407,8 @@ def _fix_lookup_exclusions(sql: str) -> str | None:
         return None
     new = re.sub(r"(?i)\s+AND\s+client_location\s+NOT\s+IN\s*\([^()]*\)", "", sql)
     new = re.sub(r"(?i)\s+AND\s+client_location\s*(!=|<>)\s*''", "", new)
+    new = re.sub(r"(?i)\s+AND\s+loc\s*!=\s*''\s+AND\s+splitByString\(\s*', '\s*,\s*loc\s*\)\[-1\]\s+NOT\s+IN\s*\([^()]*\)",
+                 "", new)
     return new if new != sql else None
 
 
@@ -904,11 +932,11 @@ def _place_cities(question: str, data_range: dict):
     end = _date.fromisoformat(data_range["last_full_day"]) + timedelta(days=1)
     start = end - timedelta(days=7)
     tz = settings.timezone
-    sql = (f"SELECT replaceOne(client_location, ' Pakistan', '') AS city, "
+    sql = (f"SELECT replaceOne({concepts.LOC_CITY}, ' Pakistan', '') AS city, "
            f"uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users FROM {settings.full_table} "
            f"WHERE start_time >= toUnixTimestamp('{start} 00:00:00', '{tz}') AND start_time < "
-           f"toUnixTimestamp('{end} 00:00:00', '{tz}') AND {place.sql} AND client_location NOT IN {_NOT_A_CITY} "
-           "GROUP BY client_location ORDER BY users DESC, city LIMIT 500")
+           f"toUnixTimestamp('{end} 00:00:00', '{tz}') AND {place.sql} AND loc != '' AND {concepts.LOC_CITY} NOT IN "
+           f"{_NOT_A_CITY} GROUP BY city ORDER BY users DESC, city LIMIT 500")
     try:
         res = db.cached_query(sql, max_rows=500, ttl=3600, timeout=60)
     except QueryError:
@@ -1107,7 +1135,8 @@ SECOND_OPINION_BRIEF = (
     "e.g. 'used more than 1 GB', 'on every day', 'used X but not Y'; (3) whether the question asks for a part of a "
     "whole (a share in percent) or the amount itself; (4) the exact boundaries of the period and of any hour "
     "window (an hour window 'to 5am' ends before 05:00); (5) which column holds each named thing (the subscriber's "
-    "city and ISP: client_location, client_asn; the server's place and owner: server_location, server_asn); (6) "
+    "city and ISP: the last part of loc, client_asn - never client_location; the server's place and owner: "
+    "server_location, server_asn); (6) "
     "the ranking measure and a tie-breaker. Then write the query, test it, and submit it. Work these points out "
     "silently: do not write them out, call run_sql and submit_answer directly (every written word costs time)."
     "</independent_check>")
@@ -1621,7 +1650,7 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                 ready = (f" A query that answers it (adapt it if the question asks for more):\n{fallback[4]}"
                          if fallback else "")
                 if (city := concepts.city_in(question)):
-                    ready += f" '{city}' is a city: filter with client_location = '{city} Pakistan'."
+                    ready += f" '{city}' is a city: filter with {concepts.city_filter(city + ' Pakistan')}."
                 feedback = (f"Not accepted yet. {concept_hint} The data can answer the question with these apps, so "
                             "write the query using the concept's app_label list (state your interpretation as an "
                             f"assumption), test it, and submit it.{ready} Only if it truly cannot be answered, submit "
@@ -1636,9 +1665,9 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                 clarify_pushed = True
                 say("Looking again before asking you")
                 city = concepts.city_in(question)
-                where = f" '{city}' is a city: use client_location = '{city} Pakistan'." if city else ""
+                where = f" '{city}' is a city: use {concepts.city_filter(city + ' Pakistan')}." if city else ""
                 feedback = ("Not accepted yet: the question can be answered without asking the user." + where +
-                            " Look names up in the right column (cities in client_location, neighbourhoods and "
+                            " Look names up in the right column (cities: the last part of loc, neighbourhoods and "
                             "roads in loc, apps in app_label or app_concepts), use the defaults for anything not "
                             "stated, write the query, test it, and submit it. Ask the user only about a real "
                             "ambiguity, such as a place that exists in several cities.")
@@ -1698,6 +1727,8 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                 if (fixed := _safe(fix_country_as_city, q_scope, plan["sql"])):
                     plan["sql"] = fixed
                     say("Counting all of Pakistan, not only records with an unknown city")
+                if (fixed := _safe(fix_location_column, plan["sql"])):
+                    plan["sql"] = fixed
                 if (fixed := _safe(fix_rounded_order, plan["sql"])):
                     plan["sql"] = fixed
                 if (fixed := _safe(fix_brand_values, plan["sql"])):
@@ -2012,7 +2043,7 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
 
 
 _PROFILE_DEFAULT = ("arrayStringConcat(arraySort(groupUniqArrayIf(loc, loc != '')), ' | ') AS address, arrayStringConcat(arraySort(groupUniqArrayIf(client_asn, client_asn != '')), ' | ') AS isp, "
-                    "arrayStringConcat(arraySort(groupUniqArrayIf(client_location, client_location != '')), ' | ') AS city")
+                    f"arrayStringConcat(arraySort(groupUniqArrayIf({concepts.LOC_CITY}, loc != '')), ' | ') AS city")
 
 
 def profile_fallback(question: str, turns: list[dict] | None, data_range: dict):
@@ -2063,7 +2094,7 @@ def identifier_fallback(question: str, turns: list[dict] | None, data_range: dic
     if keys and not subs:
         e = keys[0]
         sql = (f"SELECT subscriber_id, count() AS connections, anyIf(client_asn, client_asn != '') AS isp, "
-               f"any(client_location) AS city\nFROM {settings.full_table}\nWHERE {period}\n  AND {e.sql}\n"
+               f"anyIf({concepts.LOC_CITY}, loc != '') AS city\nFROM {settings.full_table}\nWHERE {period}\n  AND {e.sql}\n"
                f"GROUP BY subscriber_id\nORDER BY connections DESC\nLIMIT 50")
         title, what = f"Who has {e.kind.upper() if e.kind != 'ip' else 'IP'} {e.name}", f"the subscribers seen with {e.name}"
     elif subs and wants_profile(question):
@@ -2347,7 +2378,8 @@ def follow_up_dropped_filters(question: str, sql: str, turns: list[dict] | None)
     for col, vals, text in _where_filters(prev["data"]["sql"]):
         if profile and col != "subscriber_id":
             continue
-        present = any(f"'{v}'" in s or (col == "loc" and v.lower() in s.lower()) for v in vals) or \
+        present = any(f"'{v}'" in s or f", {v}'" in s or (col == "loc" and v.lower() in s.lower())
+                      for v in vals) or \
             (col == "block_type" and "block_type" in s)
         if col in own_kinds:
             replaces = re.search(r"(?<![a-z])(same|now|only|just|instead|rather|sirf)(?![a-z])", q)
@@ -2568,28 +2600,29 @@ def field_checks(question: str, sql: str, done: set) -> tuple[str, str, str] | N
                 return r
 
     if re.search(r"only (the )?province|province[- ]only|province is known|province level", q) and \
-            re.search(r"client_location\s+NOT\s+IN\s*\([^)]*Punjab Pakistan", s, re.I):
+            re.search(r"(client_location|\])\s+NOT\s+IN\s*\([^)]*Punjab Pakistan", s, re.I):
         if (r := first("province_only", "Keeping the province-only records",
                        "Not accepted yet: records where only the province is known ARE the values 'Punjab Pakistan', "
                        "'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan' (and 'Balochistan Pakistan' if present). Keep "
-                       "them with client_location IN (...) instead of leaving them out. Test, and submit again.")):
+                       f"them with {concepts.LOC_CITY} IN (...) instead of leaving them out. Test, and submit again.")):
             return r
 
     if re.search(r"(?<![a-z])(come|came|coming|comes|connect(ed|ing)?|connections?|users?|subscribers?|people) from(?![a-z])",
-                 q) and "server" not in q and "server_location" in low and "client_location" not in low:
+                 q) and "server" not in q and "server_location" in low and not re.search(r"client_location|(?<![\w.])loc(?![\w])", low):
         if (r := first("from_place", "Using where the subscribers are",
-                       "Not accepted yet: where connections come FROM is the subscriber's place, client_location "
-                       "(foreign places: client_location != '' AND NOT endsWith(client_location, 'Pakistan')). "
-                       "server_location is where the servers are. Use client_location, test, and submit again.")):
+                       "Not accepted yet: where connections come FROM is the subscriber's place, the last part of "
+                       f"loc, {concepts.LOC_CITY} (foreign places: loc != '' AND NOT endsWith({concepts.LOC_CITY}, "
+                       "'Pakistan')). server_location is where the servers are. Use loc, test, and submit again.")):
             return r
 
     if (re.search(r"(?<![a-z])(foreign|abroad|outside (of )?pakistan|other countries|overseas|international|"
-                  r"not in pakistan)(?![a-z])", q) and "server" not in q and "client_location" in low
-            and not re.search(r"not\s*\(?\s*endswith\(\s*client_location\s*,\s*'\s*pakistan'|client_location\s+not\s+i?like\s+"
-                              r"'%pakistan'|not\s+match\(\s*client_location", low)):
+                  r"not in pakistan)(?![a-z])", q) and "server" not in q and re.search(r"client_location|(?<![\w.])loc(?![\w])", low)
+            and not re.search(r"not\s*\(?\s*endswith\(\s*(client_location|splitbystring\(\s*', '\s*,\s*loc\s*\)\[-1\])"
+                              r"\s*,\s*'\s*pakistan'|(client_location|\])\s+not\s+i?like\s+'%pakistan'"
+                              r"|not\s+match\(\s*(client_location|splitbystring)", low)):
         if (r := first("foreign_place", "Keeping only places outside Pakistan",
                        "Not accepted yet: the question is about places OUTSIDE Pakistan, but the SQL keeps Pakistani "
-                       "cities. Add client_location != '' AND NOT endsWith(client_location, 'Pakistan') to the WHERE "
+                       f"cities. Add loc != '' AND NOT endsWith({concepts.LOC_CITY}, 'Pakistan') to the WHERE "
                        "clause (this leaves the foreign values such as 'Kabul Afghanistan', 'United States'). Test, and "
                        "submit again.")):
             return r
@@ -2807,9 +2840,10 @@ def _server_words_on_client_columns(q: str, sql: str) -> str | None:
         if re.search(rf"servers?\s+(\w+\s+){{0,2}}(in|at)\s+{re.escape(c)}|hosted\s+in\s+{re.escape(c)}", q):
             continue
         if re.search(rf"(?i)server_location\s*(=|IN\s*\(|LIKE|ILIKE)[^)]*{re.escape(city)}", s) and \
-                not re.search(r"(?i)client_location", s):
-            return (f"Not accepted yet: {city} is where the SUBSCRIBERS are, which is client_location = '{city} "
-                    "Pakistan'. server_location is where the servers are. Test, and submit again.")
+                not re.search(r"(?i)client_location|(?<![\w.])loc(?![\w])", s):
+            return (f"Not accepted yet: {city} is where the SUBSCRIBERS are, which is "
+                    f"{concepts.city_filter(city + ' Pakistan')}. server_location is where the servers are. Test, and "
+                    "submit again.")
     return None
 
 
@@ -3052,8 +3086,8 @@ def unknown_city_in_ranking(result) -> str | None:
         found = sorted({str(r[i]) for r in result.rows if str(r[i]).strip().lower() in _UNKNOWN_CITY})
         if found:
             return (f"Not accepted yet: the rows include {', '.join(repr(v) for v in found)}, which mean the city is "
-                    "unknown, not a city. Leave them out with client_location NOT IN ('Pakistan', 'Punjab Pakistan', "
-                    "'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan', ''), "
+                    f"unknown, not a city. Leave them out with loc != '' AND {concepts.LOC_CITY} NOT IN ('Pakistan', "
+                    "'Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan'), "
                     "test, and submit again.")
     return None
 
@@ -3262,8 +3296,8 @@ def place_mismatch(question: str, sql: str) -> str | None:
     if not city or city.lower() in s:
         return None
     return (f"Not accepted yet: the question is about {city}, but the SQL does not filter on it. For a follow-up, keep "
-            f"everything else from the previous query and change only the place. Use client_location = '{city} Pakistan' "
-            f"(city level) or loc ILIKE '%{city}%' (cell-site addresses); update the understood question, title and assumptions to {city} too; test, and submit again.")
+            f"everything else from the previous query and change only the place. Use "
+            f"{concepts.city_filter(city + ' Pakistan')}; update the understood question, title and assumptions to {city} too; test, and submit again.")
 
 
 _RANKING = re.compile(r"\b(top|most|popular|highest|biggest|zyada|ziada|sab se|sb se|leading|best|number one|"
@@ -3446,7 +3480,7 @@ def fix_rank_measure(question: str, sql: str, turns: list[dict] | None = None) -
     return new if new != s else None
 
 
-_GROUPABLE = ("client_asn", "requested_server", "client_location", "server_asn", "server_location", "app_category")
+_GROUPABLE = ("client_asn", "requested_server", "loc", "server_asn", "server_location", "app_category")
 
 
 def fix_empty_group(sql: str) -> str | None:
@@ -3496,9 +3530,12 @@ def fix_country_as_city(question: str, sql: str) -> str | None:
     """'in Pakistan' means the whole country, but client_location = 'Pakistan' is the value for records whose city is
     unknown. Bench 2026-11-26: 'top 10 apps in pakistan' was 11 times too small."""
     s = sql or ""
-    if _UNKNOWN_CITY_Q.search(question or "") or not re.search(r"(?i)client_location\s*(=\s*'Pakistan'|IN\s*\(\s*'Pakistan'\s*\))", s):
+    # the city written with client_location or read from loc (its last part)
+    cond = (r"(?:client_location\s*(?:=\s*'Pakistan'|IN\s*\(\s*'Pakistan'\s*\))"
+            r"|endsWith\(\s*loc\s*,\s*', Pakistan'\s*\)"
+            r"|splitByString\(\s*', '\s*,\s*loc\s*\)\[-1\]\s*(?:=\s*'Pakistan'|IN\s*\(\s*'Pakistan'\s*\)))")
+    if _UNKNOWN_CITY_Q.search(question or "") or not re.search(rf"(?i){cond}", s):
         return None
-    cond = r"client_location\s*(?:=\s*'Pakistan'|IN\s*\(\s*'Pakistan'\s*\))"
     new = re.sub(rf"(?i)\s+AND\s+{cond}", "", s)
     new = re.sub(rf"(?i)\bWHERE\s+{cond}\s+AND\b", "WHERE", new)
     return new if new != s else None
@@ -3665,6 +3702,26 @@ def people_share_not_people(question: str, sql: str) -> str | None:
             "Test, and submit again.")
 
 
+def fix_location_column(sql: str) -> str | None:
+    """Team decision 2026-11-27: location always comes from loc, never client_location. The city is the last part of
+    loc ('House 443, Street 35, Town Ward, Lahore Pakistan' -> 'Lahore Pakistan'); records without loc
+    (unidentified traffic) have no place. Rewrites whatever the AI wrote with client_location."""
+    s = sql or ""
+    if "client_location" not in s.lower():
+        return None
+    city = concepts.LOC_CITY
+    lit = r"'((?:[^'\\]|\\.)*)'"
+    new = re.sub(rf"(?i)\bclient_location\s*(?:=|==)\s*{lit}",
+                 lambda m: f"endsWith(loc, ', {m.group(1)}')" if m.group(1) else "loc = ''", s)
+    new = re.sub(rf"(?i)\bclient_location\s*(?:!=|<>)\s*{lit}",
+                 lambda m: f"NOT endsWith(loc, ', {m.group(1)}')" if m.group(1) else "loc != ''", new)
+    new = re.sub(r"(?i)\bclient_location\s+NOT\s+IN\s*\(", f"loc != '' AND {city} NOT IN (", new)
+    # a bare city column in a select list gets a readable name
+    new = re.sub(r"(?i)(\bSELECT\s+(?:DISTINCT\s+)?|,\s*)client_location(\s*(?:,|\bFROM\b))", rf"\1{city} AS city\2", new)
+    new = re.sub(r"(?i)(?<![\w.])client_location(?![\w])", city, new)
+    return new if new != s else None
+
+
 def fix_background_excluded(sql: str, question: str = "") -> str | None:
     """An app ranking whose top rows are background labels: add app_label NOT IN (background labels). Only for one
     plain SELECT grouped by app (not websites, where unlabelled sites are named another way)."""
@@ -3823,10 +3880,10 @@ def cities_merged(question: str, sql: str) -> str | None:
     if len(cities) < 2 or _TOGETHER.search(question.lower()) or not all(c.lower() in s for c in cities):
         return None
     select_part = s.split(" from ", 1)[0] if " from " in s else s.split("\nfrom", 1)[0]
-    if "client_location" in select_part or "city" in select_part:
+    if "client_location" in select_part or "city" in select_part or "loc)[-1]" in select_part:
         return None
     return (f"Not accepted yet: the question asks about {' and '.join(cities)} separately, but the SQL adds them "
-            "together. Add the city as a column (replaceOne(client_location, ' Pakistan', '') AS city) and group by "
+            f"together. Add the city as a column (replaceOne({concepts.LOC_CITY}, ' Pakistan', '') AS city) and group by "
             "it, so each city has its own rows, test, and submit again.")
 
 
@@ -4315,7 +4372,7 @@ def shape_hints(question: str) -> list[str]:
         q = (question or "").lower()
         asked = [f for f, rx in (("arrayStringConcat(arraySort(groupUniqArrayIf(loc, loc != '')), ' | ') AS address", r"address|ghar|pata|location|live|rehta|where|kahan|area"),
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(client_asn, client_asn != '')), ' | ') AS isp", r"isp|network|provider|operator"),
-                                 ("arrayStringConcat(arraySort(groupUniqArrayIf(client_location, client_location != '')), ' | ') AS city", r"city|shehar|location|where|kahan"),
+                                 (f"arrayStringConcat(arraySort(groupUniqArrayIf({concepts.LOC_CITY}, loc != '')), ' | ') AS city", r"city|shehar|location|where|kahan"),
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(imsi, imsi != '')), ' | ') AS imsi", r"imsi|sim"), ("arrayStringConcat(arraySort(groupUniqArrayIf(imei, imei != '')), ' | ') AS imei", r"imei|device|handset|phone set"),
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(geo, geo != '')), ' | ') AS geo", r"geo|coordinates|lat|lon|map"),
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(client_ip, client_ip != '')), ' | ') AS ip", r"(?<![a-z])ip(?![a-z])"),
@@ -4429,7 +4486,7 @@ def reference_dropped(question: str, sql: str, turns: list[dict]) -> str | None:
         return None
     r = refs[0]
     stored = context._stored_values(r["column"], r["values"])
-    if any(f"'{v}'" in (sql or "") for v in list(r["values"]) + stored):
+    if any(f"'{v}'" in (sql or "") or f", {v}'" in (sql or "") for v in list(r["values"]) + stored):
         return None
     return ("Not accepted yet: the question is about rows of an earlier answer, but the SQL does not use them. " +
             context.reference_lines(refs, wants_profile(question))[0] + " Update the understood question, test, and submit again.")

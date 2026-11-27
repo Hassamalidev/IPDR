@@ -349,11 +349,12 @@ def string_columns() -> list[str]:
     eff = effective()
     out = []
     for c in eff["columns"]:
-        if c["empty"] or c["name"] in ("log_id",):
+        # location is read from loc only (team decision 2026-11-27): no client_location / client_geo
+        if c["empty"] or c["name"] in ("log_id", "client_location", "client_geo"):
             continue
         if not c["type"] or "String" in c["type"]:
             out.append(c["name"])
-    return out
+    return out + ["city"]  # computed: the last part of loc
 
 
 def template_csv() -> str:

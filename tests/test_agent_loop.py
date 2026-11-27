@@ -106,7 +106,7 @@ def test_failed_final_sql_goes_back_as_tool_error(run):
 
 
 def test_database_error_is_fed_back(run):
-    db = FakeDB(fail="client_location")
+    db = FakeDB(fail="Karachi Pakistan")
     bad = GOOD_SQL
     ok = GOOD_SQL.replace("AND client_location = 'Karachi Pakistan'\n", "")
     ans, session, *_ = run([

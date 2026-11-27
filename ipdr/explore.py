@@ -16,7 +16,10 @@ MAX_DAYS = None
 MAX_PAGE = 1000
 MAX_OFFSET = 100_000
 
-DEFAULT_COLUMNS = ["start_time", "subscriber_id", "client_location", "app_label", "app_category",
+# Computed fields. The city is read from loc (team decision 2026-11-27: client_location is never used).
+VIRTUAL = {"city": concepts.LOC_CITY}
+
+DEFAULT_COLUMNS = ["start_time", "subscriber_id", "city", "app_label", "app_category",
                    "requested_server", "server_ip", "server_port", "c2s_byte_num", "s2c_byte_num", "duration"]
 
 OPS = {
@@ -90,10 +93,13 @@ def _kind(name: str, typ: str) -> str:
 def fields() -> list[dict]:
     out = []
     for c in dictionary.effective()["columns"]:
-        if c["empty"]:
+        if c["empty"] or c["name"] == "client_location":
             continue
         out.append({"name": c["name"], "type": c["type"], "kind": _kind(c["name"], c["type"]),
                     "description": c["description"]})
+    out.append({"name": "city", "type": "String", "kind": "string",
+                "description": "The subscriber's city: the last part of loc, e.g. 'Lahore Pakistan'. Empty for "
+                               "records with no identified subscriber."})
     out.insert(0, {"name": APP_GROUP, "type": "app group", "kind": "group",
                    "description": "What kind of app it is (adult content, VPN, social media, games...). Covers every app_label of that kind.",
                    "options": [{"value": c["key"], "label": c["key"].replace("_", " "), "description": c["description"]}
@@ -176,9 +182,9 @@ def _split(v: str, field: str = "") -> list[str]:
                 cur = []
             cur.append(p)
         return out + ([", ".join(cur)] if cur else [])
-    if field in ("server_asn", "client_asn", "client_location", "server_location"):
+    if field in ("server_asn", "client_asn", "city", "server_location"):
         from . import catalog
-        known = {str(x) for x, _ in (catalog.load().get(field) or [])}
+        known = {str(x) for x, _ in (catalog.load().get("client_location" if field == "city" else field) or [])}
         out, i = [], 0
         while i < len(pieces):
             for j in range(len(pieces), i, -1):
@@ -255,7 +261,7 @@ def _where(q: ExploreQuery, fmap: dict, params: dict) -> list[str]:
             raise ExploreError(f"Unknown field: {f.field}.")
         if kind == "time":
             raise ExploreError(f"Filter {f.field} with the time range instead.")
-        col, p, op = f.field, f"p{i}", f.op
+        col, p, op = VIRTUAL.get(f.field, f.field), f"p{i}", f.op
         valid = {k for k, _ in OPS[kind]}
         if kind == "group":
             if op not in valid:
@@ -301,7 +307,7 @@ def _where(q: ExploreQuery, fmap: dict, params: dict) -> list[str]:
             elif op == "starts":
                 params[p] = value; parts.append(f"startsWith({col}, {{{p}:String}})")
             elif op == "in":
-                items = _split(value, col)
+                items = _split(value, f.field)
                 if not items:
                     raise ExploreError(f"List at least one value for {col}, separated by commas.")
                 params[p] = items; parts.append(f"has({{{p}:Array(String)}}, {col})")
@@ -338,8 +344,10 @@ def build(q: ExploreQuery, *, count: bool = False, export_limit: int | None = No
 
     if q.mode == "records":
         cols = [c for c in (q.columns or DEFAULT_COLUMNS) if c in fmap and fmap[c] != "group"] or ["start_time"]
-        select = ",\n       ".join(f"toDateTime({c}, '{TZ}') AS {c}" if fmap[c] == "time" else c for c in cols)
+        select = ",\n       ".join(f"toDateTime({c}, '{TZ}') AS {c}" if fmap[c] == "time" else
+                                     f"{VIRTUAL[c]} AS {c}" if c in VIRTUAL else c for c in cols)
         sort = q.sort if q.sort in fmap and fmap[q.sort] != "group" else "start_time"
+        sort = VIRTUAL.get(sort, sort)
         limit = export_limit or q.limit
         offset = 0 if export_limit else q.offset
         keys = 0 if export_limit else 2
@@ -355,7 +363,7 @@ def build(q: ExploreQuery, *, count: bool = False, export_limit: int | None = No
         if g in TIME_GROUPS:
             groups.append((g, TIME_GROUPS[g][1]))
         elif g in fmap and fmap[g] not in ("time", "group"):
-            groups.append((g, g))
+            groups.append((g, VIRTUAL.get(g, g)))
         else:
             raise ExploreError(f"Cannot group by {g}.")
     measures = [m for m in q.measures if m in MEASURES] or ["connections"]
@@ -376,11 +384,11 @@ def values(field: str, search: str, day: str, db) -> list[dict]:
     if fmap.get(field) != "string":
         return []
     sql = f"""
-        SELECT {field} AS value, count() AS rows
+        SELECT {VIRTUAL.get(field, field)} AS value, count() AS rows
         FROM {settings.full_table}
         WHERE start_time >= toUnixTimestamp({{d:String}}, '{TZ}')
           AND start_time <  toUnixTimestamp({{d:String}}, '{TZ}') + 86400
-          AND {field} != '' AND positionCaseInsensitiveUTF8({field}, {{q:String}}) > 0
+          AND {VIRTUAL.get(field, field)} != '' AND positionCaseInsensitiveUTF8({VIRTUAL.get(field, field)}, {{q:String}}) > 0
         GROUP BY value ORDER BY rows DESC LIMIT 30"""
     res = db.cached_query(sql, max_rows=30, params={"d": f"{day} 00:00:00", "q": search}, ttl=1800)
     return [{"value": v, "rows": n} for v, n in res.rows]
@@ -389,7 +397,8 @@ def values(field: str, search: str, day: str, db) -> list[dict]:
 def record_sql(t: str, log_id: str) -> tuple[str, dict]:
     when = _dt(t, "record")
     cols = [f["name"] for f in fields() if f["kind"] != "group"]
-    select = ", ".join(f"toDateTime({c}, '{TZ}') AS {c}" if c in TIME_COLS else c for c in cols)
+    select = ", ".join(f"toDateTime({c}, '{TZ}') AS {c}" if c in TIME_COLS else
+                       f"{VIRTUAL[c]} AS {c}" if c in VIRTUAL else c for c in cols)
     sql = (f"SELECT {select}\nFROM {settings.full_table}\n"
            f"WHERE start_time = toUnixTimestamp({{t:String}}, '{TZ}') AND log_id = {{id:String}}\nLIMIT 1")
     return sql, {"t": when.strftime("%Y-%m-%d %H:%M:%S"), "id": log_id}
@@ -468,16 +477,16 @@ def interpret(text: str) -> dict:
     places: dict[str, list[str]] = {}
     for e in catalog.entities(plain):
         if e.kind in ("city", "region", "place"):
-            places.setdefault("client_location", []).extend(e.values)
+            places.setdefault("city", []).extend(e.values)
             said.append(e.name if e.kind != "region" else f"{e.name} (province, city unknown)")
         elif e.kind in ("area", "road"):
             filters.append({"field": "loc", "op": "contains", "value": e.values[0]}); said.append(f"{e.name} (in addresses)")
         else:
             continue
         used |= set(catalog.norm(e.name).split()) | set(catalog.norm(e.values[0]).split())
-    if places.get("client_location"):
-        vals = list(dict.fromkeys(places["client_location"]))
-        filters.append({"field": "client_location", "op": "in" if len(vals) > 1 else "eq",
+    if places.get("city"):
+        vals = list(dict.fromkeys(places["city"]))
+        filters.append({"field": "city", "op": "in" if len(vals) > 1 else "eq",
                         "value": "; ".join(vals) if any("," in v for v in vals) else ", ".join(vals)})
     for short, full in concepts._CITY_SHORT.items():
         if f" {short} " in f" {plain.lower()} ":

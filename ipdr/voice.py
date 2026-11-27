@@ -54,8 +54,8 @@ def vocabulary() -> str:
     try:
         day_sql = f"start_time >= toUnixTimestamp(today() - 2, '{settings.timezone}') AND start_time < toUnixTimestamp(today() - 1, '{settings.timezone}')"
         res = db.cached_query(
-            f"SELECT replaceOne(client_location, ' Pakistan', '') AS c FROM {settings.full_table} "
-            f"WHERE {day_sql} AND client_location LIKE '% Pakistan' GROUP BY c ORDER BY count() DESC LIMIT 25",
+            f"SELECT replaceOne(splitByString(', ', loc)[-1], ' Pakistan', '') AS c FROM {settings.full_table} "
+            f"WHERE {day_sql} AND loc LIKE '% Pakistan' GROUP BY c ORDER BY count() DESC LIMIT 25",
             max_rows=25, ttl=3600, timeout=20)
         found = [r[0] for r in res.rows if r[0] and r[0] not in ("Punjab", "Sindh")]
         if found:

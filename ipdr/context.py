@@ -218,6 +218,7 @@ _EXAMPLE_VALUES = [
     (re.compile(r"(?<![\w.])(app_label)\s+LIKE\s+'[^']*'", re.I), r"\1 IN (<the app's labels>)"),
     (re.compile(r"(?<![\w.])(?<!NOT )(client_location)\s+IN\s*\(\s*'[^)]*\)", re.I), r"\1 IN ('<City> Pakistan', ...)"),
     (re.compile(r"(?<![\w.])(client_location)\s*=\s*'[^']*'", re.I), r"\1 = '<City> Pakistan'"),
+    (re.compile(r"endsWith\(\s*loc\s*,\s*', [^']*'\s*\)", re.I), "endsWith(loc, ', <City> Pakistan')"),
     (re.compile(r"(?<![\w.])(?<!NOT )(client_asn)\s+IN\s*\(\s*'[^)]*\)", re.I), r"\1 IN (<the ISP's stored names>)"),
     (re.compile(r"(?<![\w.])(client_asn)\s*=\s*'[^']*'", re.I), r"\1 = '<ISP stored name>'"),
     (re.compile(r"(?<![\w.])(subscriber_id)\s+IN\s*\(\s*'[^)]*\)", re.I), r"\1 IN (<the subscriber ids>)"),
@@ -495,8 +496,13 @@ def reference_lines(refs: list[dict], profile: bool = False) -> list[str]:
         which = ("the first row of" if r["single"] and r["of"] > 1 else "every row of" if len(r["values"]) > 1 else "")
         what = f"{which or 'the'} {r['column']} value{'s' if len(r['values']) > 1 else ''}"
         if r["column"] in ("app_label", "client_location", "client_asn"):
+            from . import concepts
+            # "client_location" is only this module's name for a city: the filter itself reads the city from loc.
+            col = concepts.LOC_CITY if r["column"] == "client_location" else r["column"]
+            if r["column"] == "client_location":
+                what = what.replace("client_location", "city")
             out.append(f"The question refers to {what} from the earlier answer \"{r['turn']}\" "
-                       f"({', '.join(r['values'])}): filter with {r['column']} IN ({vals}). Answer the new question "
+                       f"({', '.join(r['values'])}): filter with {col} IN ({vals}). Answer the new question "
                        "for exactly that, keeping the earlier period and place unless the question changes them. Do not "
                        "ask the user which one.")
             continue
