@@ -9,6 +9,7 @@ os.environ["IPDR_PROVIDER"] = "anthropic"
 os.environ["IPDR_MODEL"] = "claude-opus-5-5"
 os.environ["IPDR_BASE_URL"] = ""
 os.environ["IPDR_SECOND_OPINION"] = "off"  # scripted model turns; the second opinion has its own tests
+os.environ["IPDR_ATTEMPTS"] = "1"  # scripted model turns; the vote has its own tests
 os.environ["IPDR_ASK_FIRST"] = "off"  # questions without a period would be asked back; ask_first has its own tests
 
 from ipdr import main, store

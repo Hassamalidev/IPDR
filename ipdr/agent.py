@@ -384,12 +384,23 @@ def _fix_lookup_exclusions(sql: str) -> str | None:
     return new if new != sql else None
 
 
+def _fix_nested_count(sql: str) -> str | None:
+    """sum(count()) -> count(); sumIf(count(), c) -> countIf(c). ClickHouse refuses an aggregate inside an aggregate
+    (ILLEGAL_AGGREGATION); the model wrote these for 'connections per user' and lost several rounds on them."""
+    s = sql or ""
+    new = re.sub(r"(?i)\bsum\s*\(\s*count\s*\(\s*\*?\s*\)\s*\)", "count()", s)
+    new = re.sub(r"(?i)\bsumIf\s*\(\s*count\s*\(\s*\*?\s*\)\s*,\s*([^()]*(?:\([^()]*\)[^()]*)*)\)",
+                 lambda m: f"countIf({m.group(1).strip()})", new)
+    return new if new != s else None
+
+
 def repair_measures(sql: str) -> str | None:
     orig = sql or ""
     sql = _fix_one_arg_if(orig) or orig
     sql = _fix_lookup_exclusions(sql) or sql
     sql = _fix_subquery_period(sql) or sql
     sql = re.sub(r"(?i)\bsum\s*\(\s*block_type\s*\)", "count()", sql)
+    sql = _fix_nested_count(sql) or sql
     if sql != orig:
         return repair_measures(sql) or sql
     loose = _fix_loose_or(sql or "")
@@ -837,9 +848,12 @@ def answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
         hit = _from_cache(key, question, step)
         if hit is not None:
             return hit
-    ans = _answer(question, turns, cfg, data_range, step, cancel)
-    if ans.result is not None and ans.result.rows and second_opinion_wanted(question, cfg):
-        ans = _second_opinion(ans, question, turns, cfg, data_range, step, cancel)
+    if attempts_wanted() > 1:
+        ans = _vote(question, turns, cfg, data_range, step, cancel, attempts_wanted())
+    else:
+        ans = _answer(question, turns, cfg, data_range, step, cancel)
+        if ans.result is not None and ans.result.rows and second_opinion_wanted(question, cfg):
+            ans = _second_opinion(ans, question, turns, cfg, data_range, step, cancel)
     ans.plan = _safe(note_partial_days, ans.plan, ans.result, data_range) or ans.plan
     if ans.result is not None:
         ans.plan = _safe(note_background_excluded, ans.plan, ans.plan.get("sql") or ans.sql or "") or ans.plan
@@ -1094,7 +1108,175 @@ SECOND_OPINION_BRIEF = (
     "whole (a share in percent) or the amount itself; (4) the exact boundaries of the period and of any hour "
     "window (an hour window 'to 5am' ends before 05:00); (5) which column holds each named thing (the subscriber's "
     "city and ISP: client_location, client_asn; the server's place and owner: server_location, server_asn); (6) "
-    "the ranking measure and a tie-breaker. Then write the query, test it, and submit it.</independent_check>")
+    "the ranking measure and a tie-breaker. Then write the query, test it, and submit it. Work these points out "
+    "silently: do not write them out, call run_sql and submit_answer directly (every written word costs time)."
+    "</independent_check>")
+
+
+THIRD_ATTEMPT_BRIEF = (
+    "<independent_check>This is an independent attempt at this question; other attempts are made separately. "
+    "Before writing SQL, look up in the data guide: (1) the exact formula of the measure asked (users, "
+    "connections, data, time, an average per user, or a share), taken from the metrics section, not guessed from "
+    "column names; (2) every filter with its exact stored value (period, place, ISP, app); (3) what one row of the "
+    "answer is and how the rows are ordered. Then write the query so it matches those definitions exactly, test it, "
+    "and submit it. Look these up silently: do not write them out, call run_sql and submit_answer directly (every "
+    "written word costs time).</independent_check>")
+ATTEMPT_BRIEFS = ["", SECOND_OPINION_BRIEF, THIRD_ATTEMPT_BRIEF]
+# The extra attempts share the AI server with the first, so each round is slower; one that is still failing after a
+# few rounds is dropped instead of holding the answer back (2026-11-27: 466 s with uncapped attempts).
+EXTRA_ATTEMPT_TURNS = 5
+# After the first result arrives, how long the others may take to confirm or contradict it.
+VOTE_WAIT_SECONDS = 75
+
+
+def attempts_wanted() -> int:
+    try:
+        return max(1, min(int(settings.attempts), len(ATTEMPT_BRIEFS)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _usable(a) -> bool:
+    return isinstance(a, Answer) and a.result is not None and bool(a.result.rows)
+
+
+def _vote(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, step: StepFn,
+          cancel: threading.Event | None, n: int) -> Answer:
+    """n independently written queries for one question, run side by side; the result most of them give wins.
+
+    As soon as two finished attempts agree, they are the majority and the rest are stopped. When no two agree, the
+    definition checks (field checks, impossible percentages) rule out attempts that break a rule, and the AI judge
+    picks between what is left. Attempt 1 reports its steps live; the others work silently."""
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    from . import compare
+
+    cancel = cancel or threading.Event()
+    label = f"Writing {n} independent queries side by side"
+    step(label)
+    sink = progress._ctx().get("sink")
+    events = [threading.Event() for _ in range(n)]
+
+    def run(i: int):
+        quiet = (lambda text: None) if i else step
+        with progress.reporting(sink if i == 0 else None, cancel=events[i]):
+            return _answer(question, turns, cfg, data_range, quiet, events[i], extra_note=ATTEMPT_BRIEFS[i],
+                           turn_limit=None if i == 0 else EXTRA_ATTEMPT_TURNS)
+
+    pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="attempt")
+    futures = {pool.submit(run, i): i for i in range(n)}
+    done: dict[int, object] = {}
+    winner: tuple[int, int] | None = None
+    first_result_at = None
+    try:
+        pending = set(futures)
+        while pending and winner is None:
+            finished, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            if cancel.is_set():
+                for e in events:
+                    e.set()
+                raise Cancelled()
+            if first_result_at and time.time() - first_result_at > VOTE_WAIT_SECONDS and not finished:
+                _debug(question, vote="stopped waiting", pending=len(pending))
+                step("The other queries are taking too long: deciding with what is ready")
+                break
+            for f in finished:
+                i = futures[f]
+                try:
+                    done[i] = f.result()
+                except Cancelled:
+                    done[i] = None
+                except Exception as e:  # one failed attempt does not stop the others
+                    done[i] = e
+                    _debug(question, attempt=i + 1, failed=str(e)[:300])
+                if i:
+                    msg = f"Query {i + 1} of {n} finished"
+                    step(msg)
+                if first_result_at is None and _usable(done[i]):
+                    first_result_at = time.time()
+                for j, other in done.items():
+                    if j != i and _usable(done[i]) and _usable(other) and compare.agree(other.result, done[i].result)[0]:
+                        winner = (min(i, j), max(i, j))
+                        break
+                if winner:
+                    break
+    finally:
+        for f, i in futures.items():
+            if not f.done():
+                events[i].set()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    answers = {i: a for i, a in done.items() if isinstance(a, Answer)}
+    usage = {"input": 0, "output": 0, "cache_read": 0, "turns": 0}
+    for a in answers.values():
+        for k in usage:
+            usage[k] += a.usage.get(k, 0)
+    lead = [label]
+
+    def finish(chosen: Answer, verdict: str, verification: dict | None) -> Answer:
+        chosen.steps = lead + list(chosen.steps) + ([verdict] if verdict else [])
+        chosen.usage = usage
+        if verification:
+            chosen.plan["verification"] = verification
+        if verdict:
+            step(verdict)
+        return chosen
+
+    if winner:
+        i, j = winner
+        agreeing = sum(1 for a in answers.values() if _usable(a) and compare.agree(answers[i].result, a.result)[0])
+        _debug(question, vote=f"{agreeing} of {len(answers)} agree", chosen=i + 1,
+               sqls=[(answers[k].plan.get("sql") or "")[:1500] for k in sorted(answers)])
+        stopped = n - len(done)
+        return finish(answers[i], f"{agreeing} of {n} queries gave the same result",
+                      {"status": "agreed",
+                       "note": f"Checked: {agreeing} independently written queries gave the same result"
+                               + (" (the last one was not needed)." if stopped else ".")})
+
+    usable = {i: a for i, a in answers.items() if _usable(a)}
+    if not usable:
+        first = done.get(0)
+        if isinstance(first, Answer):
+            return finish(first, "", None)
+        if answers:
+            return finish(answers[min(answers)], "", None)
+        errors = [e for e in done.values() if isinstance(e, Exception)]
+        raise errors[0] if errors else Cancelled()
+    if len(usable) == 1:
+        (i, only), = usable.items()
+        return finish(only, "", {"status": "not_checked",
+                                 "note": f"Only one of the {n} independent queries produced a result, so it could not "
+                                         "be compared with another."})
+
+    # No two agree: rule out the attempts that break a definition, then let the AI judge what is left.
+    step(f"The {len(usable)} queries disagree: deciding which one fits the question")
+    issues = {}
+    for i, a in usable.items():
+        found = sql_issues(question, a.plan.get("sql") or a.sql or "", turns)
+        if _safe(impossible_share, question, a.result):
+            found.append(("impossible", "A percentage above 100"))
+        issues[i] = found
+    clean = [i for i in sorted(usable) if not issues[i]] or sorted(usable)
+    reason = ""
+    if len(clean) == 1:
+        pick = clean[0]
+        broken = next((issues[i][0][1].lower() for i in usable if issues[i]), "")
+        reason = f"the others break a rule ({broken})" if broken else ""
+    else:
+        a, b = usable[clean[0]], usable[clean[1]]
+        choice, reason = _judge(question, a, b, cfg, compare.agree(a.result, b.result)[1])
+        from . import warmup
+        warmup.warm_later("after judging")
+        pick = clean[1] if choice == "B" else clean[0]
+    others = [usable[i] for i in sorted(usable) if i != pick]
+    note = (f"{len(usable)} independently written queries gave different results. "
+            + (f"This answer uses the one that fits the question best: {reason} " if reason else
+               "It could not be decided which one fits better, so the first one is shown. ")
+            + "Check the period, filters and measure below before relying on it.")
+    return finish(usable[pick], f"Using query {pick + 1}" + (f": {reason}" if reason else ""),
+                  {"status": "disagreed", "note": note, "reason": reason, "choice": str(pick + 1),
+                   "other_sql": others[0].plan.get("sql") or others[0].sql or "",
+                   "other_understood": others[0].plan.get("understood", "")})
 
 
 def second_opinion_wanted(question: str, cfg: LLMConfig) -> bool:
@@ -1256,7 +1438,8 @@ def _from_cache(key: str, question: str, step: StepFn) -> Answer | None:
 
 
 def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
-            step: StepFn, cancel: threading.Event | None = None, extra_note: str = "") -> Answer:
+            step: StepFn, cancel: threading.Event | None = None, extra_note: str = "",
+            turn_limit: int | None = None) -> Answer:
     cancel = cancel or threading.Event()
     steps: list[str] = []
 
@@ -1285,11 +1468,11 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
     usage = {"input": 0, "output": 0, "cache_read": 0, "turns": 0}
     tested_sql: set[str] = set()
     empty_checked: set[str] = set()
-    max_turns = settings.max_agent_turns
+    max_turns = min(settings.max_agent_turns, turn_limit) if turn_limit else settings.max_agent_turns
     review = review_enabled(cfg) and (needs_review(question) or (settings.review_pass or "").lower() in ("on", "always", "true", "1"))
     # The independent second query checks risky questions more strongly than the model re-reading its own answer;
     # running both cost ~40 s more per answer (bench 2026-11-26), so the self-check is skipped when it will run.
-    if review and not extra_note and second_opinion_wanted(question, cfg):
+    if review and (attempts_wanted() > 1 or (not extra_note and second_opinion_wanted(question, cfg))):
         review = False
     reviewed = False
     pending = None
@@ -1529,6 +1712,9 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                     plan["sql"] = fixed
                 if (fixed := _safe(fix_identified_traffic, question, plan["sql"])):
                     plan["sql"] = fixed
+                if (fixed := _safe(fix_packets_as_connections, q_scope, plan["sql"])):
+                    plan["sql"] = fixed
+                    say("Counting connections, not packets")
                 if (fixed := _safe(fix_per_user_numerator, q_scope, plan["sql"])):
                     plan["sql"] = fixed
                     say("Counting only identified people's records in the per-user average")
@@ -1557,7 +1743,9 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                              lambda r, s: _safe(total_as_list, question, r, turns),
                              lambda s: _safe(fix_count_of_list, question, s)),
                             ("Leaving out records with no value",
-                             lambda r, s: _safe(empty_group_in_ranking, r, s), lambda s: _safe(fix_empty_group, s))):
+                             lambda r, s: _safe(empty_group_in_ranking, r, s), lambda s: _safe(fix_empty_group, s)),
+                            ("Keeping identified subscribers only",
+                             lambda r, s: _safe(unidentified_in_list, s, r), lambda s: _safe(fix_list_identified, s))):
                         if not problem(result, plan["sql"]) or not (better := fixer(plan["sql"])):
                             continue
                         try:
@@ -2451,6 +2639,8 @@ def field_checks(question: str, sql: str, done: set) -> tuple[str, str, str] | N
         return r
     if (r := people_share_not_people(q, s)) and (r := first("people_share", "Counting the share of people", r)):
         return r
+    if (r := packets_as_connections(q, s)) and (r := first("packets_conn", "Counting connections, not packets", r)):
+        return r
     return None
 
 
@@ -3197,7 +3387,12 @@ def fix_metrics_prefix(sql: str) -> str | None:
         if not formula:
             return m.group(0)
         has_alias = re.match(r"\s+AS\b", head[m.end():], re.I)
-        return formula if has_alias else f"{formula} AS {name}"
+        # Only a whole select item gets a name: inside round(...) or a division an alias breaks the SQL
+        # (round(sum(x) / metrics.users AS users, 2)).
+        before, after = head[:m.start()], head[m.end():]
+        whole_item = (before.count("(") == before.count(")") and re.search(r"(?i)(SELECT|,)\s*$", before)
+                      and re.match(r"\s*(,|$)", after))
+        return formula if has_alias or not whole_item else f"{formula} AS {name}"
 
     def elsewhere(m):
         name = m.group(1).lower()
@@ -3318,6 +3513,47 @@ def _call_spans(text: str, names: tuple[str, ...]):
             i += 1
         if depth == 0:
             yield m.start(), i, m.group(1), text[m.end():i - 1]
+
+
+_PACKET_WORDS = re.compile(r"(?<![a-z])(packets?|pkts?)(?![a-z])")
+_PKT_EXPR = re.compile(r"(?is)^[\s()+]*(c2s_pkt_num|s2c_pkt_num)([\s()+]*(c2s_pkt_num|s2c_pkt_num))?[\s()]*$")
+
+
+def fix_packets_as_connections(question: str, sql: str) -> str | None:
+    """'Connections' answered with a sum of packets: a connection is one record, so count records. Bench 2026-11-27
+    (user report): 'average connections per user in Lahore in the last 7 days' gave 298,120 (packets per user), and
+    the second query made the same mistake."""
+    q = (question or "").lower()
+    s = sql or ""
+    if not _ASK_CONNECTIONS.search(q) or _PACKET_WORDS.search(q) or "pkt_num" not in s.lower():
+        return None
+    out, last = [], 0
+    for start, end, name, args in _call_spans(s, ("sum", "sumIf")):
+        if start < last:
+            continue
+        parts = _split_top(args)
+        if name.lower() == "sum" and len(parts) == 1 and _PKT_EXPR.match(parts[0]):
+            new = "count()"
+        elif name.lower() == "sumif" and len(parts) == 2 and _PKT_EXPR.match(parts[0]):
+            new = f"countIf({parts[1].strip()})"
+        else:
+            continue
+        out.append(s[last:start] + new)
+        last = end
+    if not out:
+        return None
+    new_sql = "".join(out) + s[last:]
+    return None if "pkt_num" in new_sql.lower() else new_sql
+
+
+def packets_as_connections(question: str, sql: str) -> str | None:
+    q = (question or "").lower()
+    if not _ASK_CONNECTIONS.search(q) or _PACKET_WORDS.search(q) or "pkt_num" not in (sql or "").lower():
+        return None
+    return ("Not accepted yet: the question asks about CONNECTIONS, but the SQL uses packet counts (c2s_pkt_num / "
+            "s2c_pkt_num). Every record is one connection: count them with count() or countIf(<condition>) (per user: "
+            "countIf(position(subscriber_id, '_') = 0) / uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0)). "
+            "Use packets only when the question says packets. Test, and submit again.")
 
 
 _ID_COND = "position(subscriber_id, '_') = 0"
@@ -4108,7 +4344,7 @@ def subscriber_shape(question: str, sql: str, result=None) -> str | None:
                                   if c["name"].lower() in ("subscriber_id", "user", "user_id", "subscriber", "number")
                                   for r in result.rows)
     if grouped and shown and not re.search(r"position\(\s*subscriber_id\s*,\s*'_'\s*\)\s*=\s*0|subscriber_id\s+NOT\s+LIKE\s+'%\\?_%'"
-                                           r"|subscriber_id\s+IN\s*\(|subscriber_id\s*=\s*'", s, re.I):
+                                           r"|subscriber_id\s+IN\s*\(\s*'|subscriber_id\s*=\s*'", s, re.I):
         return ("Not accepted yet: the list includes unidentified records, whose subscriber_id is '<ip>_<port>' and not a "
                 "person. Add AND position(subscriber_id, '_') = 0 to the WHERE clause, test, and submit again.")
     if not grouped and wants_subscriber_list(question) and not re.search(r"subscriber_id\s*(IN\s*\(|=\s*')", s, re.I):
@@ -4117,6 +4353,34 @@ def subscriber_shape(question: str, sql: str, result=None) -> str | None:
                 f"not return one row per subscriber. SELECT subscriber_id, {expr}, keep every filter the question "
                 f"names, add position(subscriber_id, '_') = 0, GROUP BY subscriber_id ORDER BY {order} DESC with the "
                 "number asked as LIMIT, update the understood question and title, test, and submit again.")
+    return None
+
+
+def unidentified_in_list(sql: str, result) -> bool:
+    """A list of subscribers whose rows include '<ip>_<port>' ids (records with no person) and whose SQL does not
+    keep identified subscribers only. 2026-11-27: 'tell me their address' listed ip_port ids with empty addresses."""
+    s = sql or ""
+    if result is None or not result.rows or not _GROUPS_BY_SUB.search(s):
+        return False
+    if re.search(r"(?i)position\(\s*subscriber_id\s*,\s*'_'\s*\)\s*=\s*0|subscriber_id\s+IN\s*\(\s*'|subscriber_id\s*=\s*'",
+                 s):
+        return False
+    cols = [i for i, c in enumerate(result.columns) if c["name"].lower() in ("subscriber_id", "subscriber", "user",
+                                                                                "user_id", "number")]
+    return any("_" in str(r[i]) for i in cols for r in result.rows)
+
+
+def fix_list_identified(sql: str) -> str | None:
+    """Keep identified subscribers only: add the condition to the outermost WHERE (or add a WHERE)."""
+    s = sql or ""
+    for m in re.finditer(r"(?i)\bWHERE\b", s):
+        before = s[:m.start()]
+        if before.count("(") == before.count(")"):
+            return s[:m.end()] + " position(subscriber_id, '_') = 0 AND" + s[m.end():]
+    for m in re.finditer(r"(?i)\bGROUP\s+BY\b", s):
+        before = s[:m.start()]
+        if before.count("(") == before.count(")"):
+            return s[:m.start()] + "WHERE position(subscriber_id, '_') = 0\n" + s[m.start():]
     return None
 
 

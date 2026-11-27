@@ -383,3 +383,36 @@ def test_share_of_people_is_counted_in_people_not_data():
     assert agent.fix_people_share("what share of traffic of jazz users went to tiktok", wrong) is None
     ok = agent.fix_people_share(q, wrong)
     assert agent.fix_people_share(q, ok) is None and check(q, ok) is None
+
+
+def test_connections_are_records_not_packets():
+    q = "Average connections per user in Lahore in the last 7 days"
+    wrong = (f"SELECT round(sumIf(c2s_pkt_num + s2c_pkt_num, position(subscriber_id, '_') = 0) / {USERS_ID}, 2) "
+             f"AS avg_connections_per_user, {USERS_ID} AS users FROM {T} WHERE {P} AND {LHR}")
+    out = agent.fix_packets_as_connections(q, wrong)
+    assert out.startswith(f"SELECT round(countIf(position(subscriber_id, '_') = 0) / {USERS_ID}, 2)")
+    assert "pkt_num" not in out
+    assert check(q, wrong) == "packets_conn" and check(q, out) is None
+    plain = f"SELECT sum(c2s_pkt_num + s2c_pkt_num) AS connections FROM {T} WHERE {P}"
+    assert agent.fix_packets_as_connections("total connections in lahore yesterday", plain) == \
+        f"SELECT count() AS connections FROM {T} WHERE {P}"
+    # packets asked for: left alone
+    assert agent.fix_packets_as_connections("packets per connection in lahore", plain) is None
+    assert check("how many packets did connections in lahore send", plain) is None
+
+
+def test_people_lists_leave_out_unidentified_records():
+    from ipdr.db import QueryResult
+    sql = (f"SELECT subscriber_id, any(loc) AS address FROM {T} WHERE {P} AND subscriber_id IN (SELECT subscriber_id "
+           f"FROM {T} WHERE {P} AND app_label = 'TikTok') GROUP BY subscriber_id")
+    res = QueryResult([{"name": "subscriber_id"}, {"name": "address"}],
+                      [["bb18424251", "House 65"], ["2001:db8:2:6729::10_7365", ""]], 2, 1, 1)
+    assert agent.unidentified_in_list(sql, res)
+    out = agent.fix_list_identified(sql)
+    assert out.startswith(f"SELECT subscriber_id, any(loc) AS address FROM {T} WHERE position(subscriber_id, '_') = 0 AND")
+    assert not agent.unidentified_in_list(out, res)
+    # the feedback check no longer skips a subquery IN (SELECT ...)
+    assert "unidentified records" in agent.subscriber_shape("their addresses", sql, res)
+    # a list of given numbers is left alone
+    given = f"SELECT subscriber_id, any(loc) FROM {T} WHERE subscriber_id IN ('923001234567') GROUP BY subscriber_id"
+    assert not agent.unidentified_in_list(given, res)

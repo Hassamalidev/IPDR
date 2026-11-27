@@ -58,9 +58,27 @@ def warm(reason: str = "") -> dict:
                 "max_tokens": 1, "stream": False, "keep_alive": "30m"}
         from .llm import openai_llm
         started = time.time()
-        resp = net.post(openai_llm._base(session.cfg) + "/chat/completions", headers=openai_llm._headers(session.cfg),
-                        json=body, timeout=(20, 180))
+        # One request per parallel attempt at the same time: a server with parallel slots keeps a cache per slot, so
+        # each slot must have read the guide for every attempt to start warm.
+        slots = max(1, int(getattr(settings, "attempts", 1) or 1))
+        replies: list = [None] * slots
+
+        def send(i: int) -> None:
+            try:
+                replies[i] = net.post(openai_llm._base(session.cfg) + "/chat/completions",
+                                      headers=openai_llm._headers(session.cfg), json=body, timeout=(20, 240))
+            except Exception as e:  # noqa: BLE001 - best effort
+                replies[i] = e
+
+        workers = [threading.Thread(target=send, args=(i,), daemon=True) for i in range(slots)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
         took = time.time() - started
+        resp = next((r for r in replies if not isinstance(r, Exception) and r is not None), None)
+        if resp is None:
+            raise RuntimeError(str(replies[0]))
         usage = (resp.json() or {}).get("usage") or {} if resp.status_code == 200 else {}
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         _state.update(last=time.time(), ok=resp.status_code == 200, seconds=round(took, 1), cached=cached)

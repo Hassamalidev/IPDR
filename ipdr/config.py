@@ -45,6 +45,7 @@ class Settings:
     ask_first: str = os.getenv("IPDR_ASK_FIRST", "on")
     # Second, independent AI query for risky question shapes (auto), every question (on), or never (off).
     second_opinion: str = os.getenv("IPDR_SECOND_OPINION", "auto")
+    attempts: int = _int("IPDR_ATTEMPTS", 3)  # independent AI queries per question, compared by vote
 
     store_path: str = os.getenv("IPDR_STORE_PATH", str(ROOT / "data" / "ipdr.sqlite3"))
 

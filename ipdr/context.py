@@ -556,7 +556,8 @@ _TALK_PRONOUNS = {"i", "i'll", "i'm", "im", "we", "we'll", "you", "you're", "me"
 _TALK_WORDS = {"later", "wait", "hold", "on", "nevermind", "never", "mind", "hmm", "hmmm", "umm", "one", "sec", "moment",
                "brb", "busy", "baad", "abhi", "nahi", "theek", "acha", "sorry", "oops", "nothing", "nope", "nah", "ok",
                "okay", "fine", "sure", "cool", "think", "check", "see", "will", "ask", "tell", "come", "back", "soon",
-               "tomorrow", "free", "maybe", "not", "now", "just", "a", "the", "it", "that", "this", "and", "to"}
+               "tomorrow", "free", "maybe", "not", "now", "just", "a", "the", "it", "that", "this", "and", "to", "let", "me",
+               "poochunga", "pochunga", "puchunga", "poochoonga", "do", "give", "minute", "sometime", "get"}
 
 
 def has_data_signal(message: str) -> bool:
@@ -572,7 +573,9 @@ def is_conversation(message: str) -> bool:
     words = re.findall(r"[a-z']+", (message or "").lower())
     if not words or len(words) > 12 or has_data_signal(message):
         return False
-    return bool(set(words) & _TALK_PRONOUNS) or set(words) <= _TALK_WORDS
+    # Every word must be a talk word: one word it does not know ("tell me their address") makes it a question for
+    # the AI, which can read it with the earlier answer.
+    return set(words) <= (_TALK_WORDS | _TALK_PRONOUNS)
 
 
 def small_talk(message: str, turns: list[dict] | None = None) -> str | None:

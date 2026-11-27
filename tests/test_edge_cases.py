@@ -607,7 +607,8 @@ def test_conversation_without_a_data_question_gets_a_reply(text):
 
 @pytest.mark.parametrize("text", ["Vungle", "snapchat", "and lahore", "same for yesterday", "only karachi",
                                   "now show users instead", "what about youtube", "i want top apps",
-                                  "main karachi ka data dekhna chahta hoon", "0325-3047295"])
+                                  "main karachi ka data dekhna chahta hoon", "0325-3047295", "tell me there address",
+                                  "tell me their address", "give me their numbers", "show me where they live"])
 def test_anything_that_could_be_a_data_question_goes_to_the_ai(text):
     from ipdr import context
     assert context.small_talk(text) is None

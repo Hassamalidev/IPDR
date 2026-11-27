@@ -217,8 +217,8 @@ columns:
   app_category: One of 19 categories, see value_lists.
   app_label: Application name from traffic classification, about 430 values, e.g. 'TikTok', 'WhatsAPP', 'Youtube_QUIC_Video'.
   l4_protocol: TCP or UDP.
-  c2s_pkt_num: Packets uplink (subscriber to server).
-  s2c_pkt_num: Packets downlink.
+  c2s_pkt_num: Packets uplink (subscriber to server). Only for questions that say packets; connections are records, counted with count() / countIf(), never a sum of packets.
+  s2c_pkt_num: Packets downlink. Only for questions that say packets.
   c2s_byte_num: Bytes uplink.
   s2c_byte_num: Bytes downlink.
   block_type: >-
