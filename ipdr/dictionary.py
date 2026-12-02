@@ -35,9 +35,17 @@ class DictionaryError(ValueError):
     pass
 
 
-@lru_cache(maxsize=1)
 def base() -> dict:
-    return yaml.safe_load(SEMANTIC_PATH.read_text(encoding="utf-8"))
+    return _base(settings.full_table)
+
+
+@lru_cache(maxsize=2)
+def _base(table: str) -> dict:
+    text = SEMANTIC_PATH.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    if data["table"] != table:  # the rules and examples name the table: use the configured one
+        data = yaml.safe_load(text.replace(data["table"], table))
+    return data
 
 
 _live = {"at": 0.0, "value": None}
@@ -47,9 +55,15 @@ _live_lock = threading.Lock()
 LIVE_CACHE = Path(settings.store_path).with_name("live_columns.json")
 
 
-def live_columns() -> list[dict]:
+def forget_live() -> None:
     with _live_lock:
-        if _live["value"] is not None and time.time() - _live["at"] < 600:
+        _live.update(at=0.0, value=None, failed_at=0)
+
+
+def live_columns() -> list[dict]:
+    which = settings.db_identity
+    with _live_lock:
+        if _live["value"] is not None and time.time() - _live["at"] < 600 and _live.get("db", which) == which:
             return _live["value"]
         if _live.get("failed_at") and time.time() - _live["failed_at"] < 60:
             return _offline_columns()
@@ -58,10 +72,10 @@ def live_columns() -> list[dict]:
         names = [c["name"] for c in res.columns]
         cols = [{"name": r[names.index("name")], "type": r[names.index("type")]} for r in res.rows]
         with _live_lock:
-            _live.update(at=time.time(), value=cols, failed_at=0)
+            _live.update(at=time.time(), value=cols, failed_at=0, db=which)
         try:
             LIVE_CACHE.parent.mkdir(parents=True, exist_ok=True)
-            LIVE_CACHE.write_text(json.dumps(cols), encoding="utf-8")
+            LIVE_CACHE.write_text(json.dumps({"db": which, "columns": cols}), encoding="utf-8")
         except OSError:
             pass
         return cols
@@ -73,10 +87,11 @@ def live_columns() -> list[dict]:
 
 def _offline_columns() -> list[dict]:
     try:
-        cols = json.loads(LIVE_CACHE.read_text(encoding="utf-8"))
+        saved = json.loads(LIVE_CACHE.read_text(encoding="utf-8"))
+        cols = saved["columns"] if isinstance(saved, dict) and saved.get("db") == settings.db_identity else []
         if cols and all("name" in c and "type" in c for c in cols):
             return cols
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         pass
     b = base()
     known = list((b.get("columns") or {}).keys()) + list((b.get("empty_columns") or {}).get("list", []))
@@ -303,10 +318,13 @@ def effective() -> dict:
     return {"columns": list(cols.values()), "notes": notes}
 
 
-def render_for_prompt() -> str:
-    b = base()
+def render_for_prompt(short: bool = False) -> str:
+    """The data guide for the AI. short: written with the short names (shorthand.py) instead of full expressions."""
+    from . import shorthand
+
+    b = shorthand.compress_all(base()) if short else base()
     eff = effective()
-    parts = []
+    parts = [shorthand.GUIDE] if short else []
     for key in ("table", "engine_notes", "grain", "data_model", "question_guide", "time", "metrics", "location", "network", "value_lists",
                 "query_rules"):
         if key in b:
@@ -316,11 +334,16 @@ def render_for_prompt() -> str:
     for c in eff["columns"]:
         typ = f" ({c['type']})" if c["type"] else ""
         if c["empty"]:
-            lines.append(f"  - {c['name']}{typ}: EMPTY")
+            # A small model picked the empty column "sessions" for "session count": it only sees columns with data.
+            if not short:
+                lines.append(f"  - {c['name']}{typ}: EMPTY")
             continue
         desc = c["description"] or "(no description yet)"
         extra = "".join(f" {label}: {c[k]}." for k, label in (("values", "Values"), ("example", "Example"), ("notes", "Notes")) if c[k])
         lines.append(f"  - {c['name']}{typ}: {desc}{extra}")
+    if short:
+        lines[0] = "columns:  # name (type): meaning. These are all the columns there are."
+        lines.append("  not recorded: phone brand or model, roaming, browser or user agent, SSL certificates, latency, direction")
     parts.append("\n".join(lines))
 
     budget = MAX_NOTES_TOTAL
@@ -331,8 +354,8 @@ def render_for_prompt() -> str:
         budget -= len(text)
         parts.append(f"notes_from_{_norm(n['name'])}: |\n" + "\n".join("  " + line for line in text.splitlines()))
 
-    parts.append(concepts.prompt_block())
-    parts.append(concepts.isp_prompt_block())
+    parts.append(concepts.prompt_block(short))
+    parts.append(shorthand.compress(concepts.isp_prompt_block()) if short else concepts.isp_prompt_block())
     from . import catalog
     if (values := catalog.prompt_block()):
         parts.append(values)

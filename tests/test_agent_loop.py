@@ -50,7 +50,7 @@ class FakeDB:
         self.fail = fail
         self.queries = []
 
-    def cached_query(self, sql, max_rows=None, params=None, ttl=600):
+    def cached_query(self, sql, max_rows=None, params=None, ttl=600, timeout=None):
         self.queries.append(sql)
         if self.fail and self.fail in sql:
             raise QueryError("Unknown identifier")

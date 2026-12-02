@@ -12,13 +12,15 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import (agent, catalog, charts, context, dictionary, explore, llm, progress, retrieval, sql_guard, store, voice,
                warmup)
+from . import config
 from .config import ROOT, settings
 from .db import QueryError, db
 
@@ -30,6 +32,8 @@ log = logging.getLogger("ipdr")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if settings.setup_problem:
+        log.error(settings.setup_problem)
     store.init()
     retrieval.seed_builtin_examples()
     catalog.warm()
@@ -37,7 +41,20 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="IPDR Analyst", docs_url=None, redoc_url=None, lifespan=lifespan)
+def use_env_changes() -> None:
+    """Before every request: if .env was saved since the last one, use the new settings."""
+    changed = config.refresh()
+    if changed & {"ch_url", "ch_user", "ch_password", "ch_database", "table"}:
+        _range_cache["value"] = None
+        dictionary.forget_live()
+        retrieval.seed_builtin_examples()  # the examples name the table
+        catalog.warm()
+    if changed & {"default_provider", "default_model", "default_base_url", "server_api_key"}:
+        warmup.warm_later("settings changed")
+
+
+app = FastAPI(title="IPDR Analyst", docs_url=None, redoc_url=None, lifespan=lifespan,
+              dependencies=[Depends(use_env_changes)])
 app.mount("/static", StaticFiles(directory=WEB / "static"), name="static")
 
 
@@ -46,10 +63,11 @@ _ACTIVE: set[str] = set()
 
 
 def data_range() -> dict:
-    if time.time() - _range_cache["at"] > 600 or _range_cache["value"] is None:
-        _range_cache["value"] = db.data_range()
-        _range_cache["at"] = time.time()
-    return _range_cache["value"]
+    now, value, which = time.time(), _range_cache["value"], settings.db_identity
+    if value is None or now - _range_cache["at"] > 600 or _range_cache.get("db") != which:
+        value = db.data_range()
+        _range_cache.update(value=value, at=time.time(), db=which)
+    return value
 
 
 def _audit(**fields) -> None:
@@ -232,7 +250,7 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
 
     conv = _conversation_or_new(body.conversation_id, body.question)
     cid = conv["id"]
-    turns = _without_small_talk(store.recent_turns(cid, limit=6)) if body.conversation_id else []
+    turns = _without_small_talk(store.recent_turns(cid, limit=16)) if body.conversation_id else []
     user_msg = store.add_message(cid, "user", "question", body.question.strip())
     store.touch_conversation(cid, title_if_empty=body.question.strip())
     _ACTIVE.add(user_msg["id"])
@@ -244,9 +262,28 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
     events: queue.Queue = queue.Queue()
     cancel = threading.Event()
     source = f"{llm.PRESETS.get(cfg.provider, {}).get('label', cfg.provider)} · {cfg.model}"
+    draft: dict = {}  # the saved message of an answer that is shown while it is still being checked
+
+    def show_draft(ans: agent.Answer) -> None:
+        data = _result_data(ans.plan, ans.sql, ans.result, ans.steps, agent.elapsed(started_at), source)
+        msg = (store.replace_message(draft["id"], "result", ans.plan.get("title", ""), data) if draft
+               else store.add_message(cid, "assistant", "result", ans.plan.get("title", ""), data))
+        draft.update(id=msg["id"], title=ans.plan.get("title", ""), data=data, seconds=data["seconds"])
+        events.put({"type": "draft", "message": msg})
+
+    def keep_draft(note: str) -> None:
+        draft["data"]["verification"] = {"status": "not_checked", "note": note}
+        events.put({"type": "message",
+                    "message": store.replace_message(draft["id"], "result", draft["title"], draft["data"])})
+
+    def save(kind: str, content: str, data: dict) -> dict:
+        return (store.replace_message(draft["id"], kind, content, data) if draft
+                else store.add_message(cid, "assistant", kind, content, data))
+
+    started_at = time.time()
 
     def work():
-        started = time.time()
+        started = started_at
         if talk or command:
             try:
                 if command:
@@ -261,6 +298,7 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
                 events.put(None)
             return
         try:
+            which_db = settings.db_identity
             try:
                 rng = data_range()
             except QueryError as e:
@@ -269,7 +307,10 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
                 events.put({"type": "step", "text": f"Answering your earlier question: “{earlier}”"})
             with progress.reporting(events.put, cancel):
                 ans = agent.answer(question, turns, cfg, rng,
-                                   lambda text: events.put({"type": "step", "text": text}), cancel)
+                                   lambda text: events.put({"type": "step", "text": text}), cancel,
+                                   preview=show_draft)
+            if settings.db_identity != which_db:  # its queries may have run on two different databases
+                raise agent.AgentError("The database settings were changed while this was being answered. Ask again.")
             if earlier:
                 ans.steps.insert(0, f"Answering your earlier question: “{earlier}”")
             seconds = agent.elapsed(started)
@@ -277,7 +318,7 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
             plan = ans.plan
             if ans.result is None:
                 kind = plan["status"]
-                msg = store.add_message(cid, "assistant", kind, plan.get("message", ""),
+                msg = save(kind, plan.get("message", ""),
                                         {"title": plan.get("title", ""), "understood": plan.get("understood", ""),
                                          "steps": ans.steps, "seconds": seconds, "source": source,
                                          "choices": plan.get("choices") or [],
@@ -289,22 +330,32 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
             else:
                 data = _result_data(plan, ans.sql, ans.result, ans.steps, seconds, source)
                 data["usage"] = ans.usage
-                msg = store.add_message(cid, "assistant", "result", plan.get("title", ""), data)
+                data["shown_after"] = draft.get("seconds", seconds)
+                msg = save("result", plan.get("title", ""), data)
                 store.touch_conversation(cid, title_if_empty=plan.get("title", ""))
                 _audit(event="chat", conversation=cid, question=body.question, status="ok", sql=data["sql"],
                        rows=len(ans.result.rows), rows_read=ans.result.rows_read, seconds=seconds,
-                       provider=cfg.provider, model=cfg.model, usage=ans.usage)
+                       shown_after=data["shown_after"], provider=cfg.provider, model=cfg.model, usage=ans.usage)
             store.touch_conversation(cid)
             events.put({"type": "message", "message": msg})
         except agent.Cancelled:
+            if draft:
+                keep_draft("The extra check was stopped, so this answer was checked once.")
+                return
             msg = store.add_message(cid, "assistant", "error", "Stopped.", {"stopped": True})
             events.put({"type": "message", "message": msg})
         except agent.AgentError as e:
-            msg = store.add_message(cid, "assistant", "error", str(e), {"source": source})
+            if draft and settings.db_identity == which_db:
+                keep_draft(f"The extra check could not be completed ({e}), so this answer was checked once.")
+                return
+            msg = save("error", str(e), {"source": source})
             _audit(event="chat", conversation=cid, question=body.question, status="error", message=str(e))
             events.put({"type": "message", "message": msg})
         except Exception:
             log.exception("chat failed")
+            if draft:
+                keep_draft("The extra check could not be completed, so this answer was checked once.")
+                return
             msg = store.add_message(cid, "assistant", "error",
                                     "Something went wrong on the server. The details are in the server log.")
             events.put({"type": "message", "message": msg})
@@ -314,12 +365,18 @@ def chat(body: ChatBody, x_llm_key: str | None = Header(default=None)):
 
     threading.Thread(target=work, daemon=True).start()
 
-    def stream():
+    def next_event():
+        try:
+            return events.get(timeout=1)
+        except queue.Empty:
+            return {}
+
+    async def stream():  # async: a page that is closed or stopped reaches the finally at once, and the work is cancelled
         try:
             yield json.dumps({"type": "conversation", "id": cid, "title": conv.get("title") or body.question[:80]}) + "\n"
             yield json.dumps({"type": "user_message", "message": user_msg}, ensure_ascii=False) + "\n"
-            while (item := events.get()) is not None:
-                yield json.dumps(item, ensure_ascii=False, default=str) + "\n"
+            while (item := await run_in_threadpool(next_event)) is not None:
+                yield (json.dumps(item, ensure_ascii=False, default=str) if item else "") + "\n"
         finally:
             cancel.set()
 

@@ -423,7 +423,7 @@ def test_people_lists_leave_out_unidentified_records():
 def test_client_location_is_rewritten_to_loc():
     f = agent.fix_location_column
     assert f(f"SELECT count() FROM {T} WHERE {P} AND client_location = 'Karachi Pakistan'") == \
-        f"SELECT count() FROM {T} WHERE {P} AND endsWith(loc, ', Karachi Pakistan')"
+        f"SELECT count() FROM {T} WHERE {P} AND (endsWith(loc, ', Karachi Pakistan') OR endsWith(loc, ', Karachi'))"
     out = f(f"SELECT client_location, count() AS c FROM {T} WHERE {P} AND client_location NOT IN ('Pakistan', '') "
             "GROUP BY client_location ORDER BY c DESC")
     assert "client_location" not in out
@@ -442,7 +442,7 @@ def test_in_pakistan_is_the_whole_country_also_in_the_loc_form():
 def test_city_filters_suggested_to_the_ai_use_loc():
     from ipdr import catalog, concepts
     karachi = next(e for e in catalog.entities("top apps in karachi") if e.kind == "city")
-    assert karachi.sql == "endsWith(loc, ', Karachi Pakistan')"
+    assert karachi.sql == "(endsWith(loc, ', Karachi Pakistan') OR endsWith(loc, ', Karachi'))"
     assert catalog.prompt_block().replace("never use client_location", "").count("client_location") == 0
     assert "client_location" not in concepts.ranking_sql("tiktok", "2026-11-01", "2026-11-02", "Lahore")
     from ipdr import dictionary

@@ -305,6 +305,7 @@ function askCard(d) {
 function verificationBlock(v) {
   if (!v || !v.status) return null;
   if (v.status === "agreed") return el("p", { class: "verify ok", text: v.note });
+  if (v.status === "draft") return el("p", { class: "verify muted draft", role: "status", text: v.note });
   if (v.status === "not_checked") return el("p", { class: "verify muted", text: v.note });
   const other = v.other_sql
     ? el("details", { class: "verify-other" },
@@ -694,6 +695,7 @@ export function renderPending() {
       line.ev = ev;
       paint(line);
     },
+    checking() { node.classList.add("checking"); },
     done() { clearInterval(id); $$("li.now", list).forEach((li) => li.classList.remove("now")); node.remove(); },
   };
 }

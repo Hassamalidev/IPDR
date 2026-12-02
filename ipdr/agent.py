@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Callable
 
-from . import catalog, concepts, context, dictionary, llm, progress, retrieval, sql_guard, store, urdu
+from . import catalog, concepts, context, dialogue, dictionary, lean, llm, progress, retrieval, shorthand, sql_guard, store, tune, urdu
 from .config import ROOT, settings
 from .db import QueryError, QueryResult, db
 from .llm import LLMConfig, LLMError, ToolCall
@@ -482,7 +482,7 @@ def fix_rounded_order(sql: str) -> str | None:
         return None
     rounded = {a.alias: a.this.this.sql("clickhouse") for a in tree.expressions
                if isinstance(a, exp.Alias) and isinstance(a.this, exp.Round) and a.this.this is not None
-               and not a.this.this.find(exp.Window)}
+               and not a.this.this.find(exp.Window) and "greatCircleDistance" not in a.this.this.sql("clickhouse")}
     if not rounded:
         return None
     last = None
@@ -769,7 +769,7 @@ def _default_overview(question: str, data_range: dict, steps: list, usage: dict,
     say("Showing an overview: the most used apps")
     try:
         checked = sql_guard.check(sql)
-        result = db.cached_query(checked)
+        result = db.cached_query(tune.late_details(checked), timeout=settings.chat_query_seconds)
     except (sql_guard.GuardError, QueryError):
         return None
     if not result.rows:
@@ -836,17 +836,36 @@ def _code_version() -> str:
     return h.hexdigest()[:16]
 
 
+def conversation_enabled() -> bool:
+    return (settings.conversation or "on").lower() not in ("off", "false", "0", "never")
+
+
+def _system_for(cfg: LLMConfig) -> str:
+    if lean.enabled(cfg):
+        return lean.system_prompt(dictionary.render_for_prompt(short=True))
+    return context.sql_system_prompt(dictionary.render_for_prompt())
+
+
+def _draft(ans: Answer, why: str) -> Answer:
+    plan = {**ans.plan, "verification": {"status": "draft", "note": f"Draft, still being checked. {why}"}}
+    return Answer(plan=plan, sql=ans.sql, result=ans.result, steps=list(ans.steps), usage=dict(ans.usage),
+                  tested=ans.tested)
+
+
 def cache_key(question: str, data_range: dict) -> str:
     import hashlib
 
     q = " ".join(re.sub(r"[^\w\s']", " ", question.lower()).split())
-    basis = json.dumps([q, data_range.get("last_full_day"), data_range.get("last", "")[:13],
+    basis = json.dumps([settings.db_identity, q, data_range.get("last_full_day"), data_range.get("last", "")[:13],
                         dictionary.render_for_prompt(), _code_version()], ensure_ascii=False)
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()
 
 
 def answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
-           step: StepFn, cancel: threading.Event | None = None) -> Answer:
+           step: StepFn, cancel: threading.Event | None = None,
+           preview: Callable[[Answer], None] | None = None) -> Answer:
+    """preview is called with a working answer that is still being checked, so a person is not kept waiting."""
+    started = time.monotonic()
     question = urdu.with_latin(question)
     if _WRITE_REQUEST.search(question.lower()):
         step("Reading the question")
@@ -867,21 +886,35 @@ def answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                                        "questions about apps, places, times, servers and subscribers, for example "
                                        "\"how many people used TikTok in Karachi last week\"."},
                       steps=["Reading the question"])
-    clarify = _safe(ask_first, question, turns, data_range)
+    talk = None
+    if turns and conversation_enabled():
+        step("Reading the conversation")
+        talk = dialogue.read(question, turns, cfg, data_range, _system_for(cfg))
+        _debug(question, conversation=talk.question, related=talk.related, read=talk.resolved, ai_s=talk.timing,
+               rows=[(r["column"], len(r["values"])) for r in talk.refs])
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if talk.resolved:
+            question, turns = talk.question, []  # complete by itself: the word-list follow-up rules are not needed
+        else:
+            talk = None
+    clarify = None if talk is not None and talk.related else _safe(ask_first, question, turns, data_range)
     if clarify is not None:
         step(clarify.steps[0])
         return clarify
-    key = None if turns or not ANSWER_CACHE else cache_key(question, data_range)
+    key = None if turns or not ANSWER_CACHE or (talk and talk.refs) else cache_key(question, data_range)
     if key:
         hit = _from_cache(key, question, step)
         if hit is not None:
             return hit
     if attempts_wanted() > 1:
-        ans = _vote(question, turns, cfg, data_range, step, cancel, attempts_wanted())
+        ans = _vote(question, turns, cfg, data_range, step, cancel, attempts_wanted(), talk=talk)
     else:
-        ans = _answer(question, turns, cfg, data_range, step, cancel)
+        ans = _answer(question, turns, cfg, data_range, step, cancel, talk=talk, preview=preview, started=started)
         if ans.result is not None and ans.result.rows and second_opinion_wanted(question, cfg):
-            ans = _second_opinion(ans, question, turns, cfg, data_range, step, cancel)
+            if preview is not None:
+                preview(_draft(ans, "A second, independent query is checking it."))
+            ans = _second_opinion(ans, question, turns, cfg, data_range, step, cancel, talk=talk)
     ans.plan = _safe(note_partial_days, ans.plan, ans.result, data_range) or ans.plan
     if ans.result is not None:
         ans.plan = _safe(note_background_excluded, ans.plan, ans.plan.get("sql") or ans.sql or "") or ans.plan
@@ -1170,7 +1203,7 @@ def _usable(a) -> bool:
 
 
 def _vote(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, step: StepFn,
-          cancel: threading.Event | None, n: int) -> Answer:
+          cancel: threading.Event | None, n: int, talk=None) -> Answer:
     """n independently written queries for one question, run side by side; the result most of them give wins.
 
     As soon as two finished attempts agree, they are the majority and the rest are stopped. When no two agree, the
@@ -1190,7 +1223,7 @@ def _vote(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, st
         quiet = (lambda text: None) if i else step
         with progress.reporting(sink if i == 0 else None, cancel=events[i]):
             return _answer(question, turns, cfg, data_range, quiet, events[i], extra_note=ATTEMPT_BRIEFS[i],
-                           turn_limit=None if i == 0 else EXTRA_ATTEMPT_TURNS)
+                           turn_limit=None if i == 0 else EXTRA_ATTEMPT_TURNS, talk=talk)
 
     pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="attempt")
     futures = {pool.submit(run, i): i for i in range(n)}
@@ -1381,14 +1414,15 @@ def sql_issues(question: str, sql: str, turns: list[dict] | None = None) -> list
 
 
 def _second_opinion(first: Answer, question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
-                    step: StepFn, cancel: threading.Event | None) -> Answer:
+                    step: StepFn, cancel: threading.Event | None, talk=None) -> Answer:
     from . import compare
 
     label = "Checking with a second, independent query"
     step(label)
     first.steps.append(label)
     try:
-        second = _answer(question, turns, cfg, data_range, lambda text: None, cancel, extra_note=SECOND_OPINION_BRIEF)
+        second = _answer(question, turns, cfg, data_range, lambda text: None, cancel,
+                         extra_note=SECOND_OPINION_BRIEF, talk=talk)
     except Cancelled:
         raise
     except Exception as e:  # the first answer stands; say it was not double-checked
@@ -1455,7 +1489,7 @@ def _from_cache(key: str, question: str, step: StepFn) -> Answer | None:
     step(steps[0])
     try:
         checked = sql_guard.check(plan["sql"])
-        result = db.cached_query(checked)
+        result = db.cached_query(tune.late_details(checked), timeout=settings.chat_query_seconds)
     except (sql_guard.GuardError, QueryError):
         store.forget_answer(key)
         return None
@@ -1466,10 +1500,38 @@ def _from_cache(key: str, question: str, step: StepFn) -> Answer | None:
     return Answer(plan=plan, sql=checked, result=result, steps=steps + ["Running the final query"], tested=True)
 
 
+def code_fixes(question: str, q_scope: str, sql: str, turns: list[dict] | None = None, say=None, typed: str = "") -> str:
+    """Corrections with one certain answer, made in code instead of asking the AI again."""
+    for label, fix in (
+            ("", expand_macros), ("", fix_shadowing_alias), ("", lambda s: fix_people_list(question, s)),
+            ("Ranking by usage, not by distance", lambda s: fix_rank_not_distance(typed, s)),
+            ("", fix_show_distance), ("", fix_metrics_prefix), ("", lambda s: repair_measures(s)),
+            ("Ranking by the measure the question asks for", lambda s: fix_rank_measure(question, s, turns)),
+            ("Counting all of Pakistan, not only records with an unknown city", lambda s: fix_country_as_city(q_scope, s)),
+            ("", fix_location_column), ("", fix_city_endings), ("", fix_rounded_order), ("", fix_brand_values), ("", fix_isp_groups),
+            ("", lambda s: fix_app_groups(s, question)), ("", fix_user_count),
+            ("Counting only the direction asked for", lambda s: fix_direction(question, s)),
+            ("", fix_group_by_measure), ("Counting them instead of listing them", fix_count_per_person),
+            ("", lambda s: fix_background_included(s, question)), ("", lambda s: fix_identified_traffic(question, s)),
+            ("Counting connections, not packets", lambda s: fix_packets_as_connections(q_scope, s)),
+            ("Counting only identified people's records in the per-user average",
+             lambda s: fix_per_user_numerator(q_scope, s)),
+            ("Counting the share of people, not of data", lambda s: fix_people_share(q_scope, s)),
+            ("", lambda s: fix_limit_one(s, question))):
+        if (fixed := _safe(fix, sql)):
+            sql = fixed
+            if label and say is not None:
+                say(label)
+    return sql
+
+
 def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
             step: StepFn, cancel: threading.Event | None = None, extra_note: str = "",
-            turn_limit: int | None = None) -> Answer:
+            turn_limit: int | None = None, talk=None, preview: Callable[[Answer], None] | None = None,
+            started: float | None = None) -> Answer:
     cancel = cancel or threading.Event()
+    started = started or time.monotonic()
+    short = lean.enabled(cfg)
     steps: list[str] = []
 
     def say(text: str) -> None:
@@ -1477,24 +1539,37 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
             steps.append(text)
             step(text)
 
-    system = context.sql_system_prompt(dictionary.render_for_prompt())
+    system = _system_for(cfg)
+    refs = talk.refs if talk is not None else []
+    typed = talk.asked if talk is not None else question
+    names = (_safe(lambda: talk.names) or {}) if talk is not None and short else {}
     if turns and (is_follow_up(question) or context.references(question, turns)):
         examples = []
     else:
-        examples = retrieval.similar(question, k=4)
+        # Fewer patterns in a conversation: the last SQL is the best pattern there.
+        examples = retrieval.similar(question, k=2 if talk is not None and talk.related else 3 if short else 4)
     user = context.sql_user_message(question, data_range, date.today().isoformat(), turns, examples,
-                                    resolved_names(question, data_range, turns))
+                                    resolved_names(question, data_range, turns, refs, talk is not None,
+                                                   names if short else None), talk=talk, short=short)
     if extra_note:
         user = f"{user}\n\n{extra_note}"
-    tools = context.sql_tools(dictionary.string_columns())
+    if short:
+        user = shorthand.compress(user, names)
+    tools = [] if short else context.sql_tools(dictionary.string_columns())
 
     say("Reading the question")
     try:
         session = llm.open_session(cfg, system, tools, user)
     except LLMError as e:
         raise AgentError(str(e)) from e
+    if short:
+        session.temperature = 0.0 if not extra_note else 0.4  # a second query must be able to differ
+        session.max_tokens = 1500
 
     usage = {"input": 0, "output": 0, "cache_read": 0, "turns": 0}
+    lookups = 0
+    restarts = 0
+    previewed = False
     tested_sql: set[str] = set()
     empty_checked: set[str] = set()
     max_turns = min(settings.max_agent_turns, turn_limit) if turn_limit else settings.max_agent_turns
@@ -1557,6 +1632,36 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
     if turns and (is_follow_up(question) or len(question.split()) <= 6 or context.references(question, turns)):
         prev = next((m.get("content", "") for m in reversed(turns) if m.get("role") == "user"), "")
         q_scope = f"{prev} {question}".strip()
+    if short:
+        begun: set[str] = set()
+
+        def run_early(sql: str) -> None:
+            try:
+                db.cached_query(tune.late_details(sql_guard.check(code_fixes(question, q_scope, lean.plain_sql(sql, names), turns, None, typed))),
+                                timeout=settings.chat_query_seconds)
+            except Exception:  # the reply's own run reports it
+                pass
+
+        def writing(text: str) -> None:
+            if text.count("```") >= 2 and (sql := lean.finished_sql(text)) and sql not in begun:
+                begun.add(sql)
+                _pool.submit(progress.bind(run_early), sql)
+
+        session.on_text = writing
+
+        def start_again(problem: str):
+            """A fresh attempt: a model that repeats a failing query keeps repeating it in the same conversation
+            (2026-12-01: the same query ten times, 174 s). It gets the complete question without the earlier SQL, what
+            went wrong, and some freedom to write it differently."""
+            names.clear()
+            fresh = context.sql_user_message(question, data_range, date.today().isoformat(), [],
+                                             retrieval.similar(question, k=4), resolved_names(question, data_range, [], refs, True),
+                                             short=True)
+            fresh += (f"\n\n<failed_before>A query for this question failed: {problem} Work out afresh what one row of "
+                      "the answer is, group by exactly those columns, and write a simpler query.</failed_before>")
+            s = llm.open_session(cfg, system, [], shorthand.compress(fresh))
+            s.temperature, s.max_tokens, s.on_text = 0.6, 1500, writing
+            return s
     review_turn = None
     failures: dict[str, int] = {}
     heavy_errors: list[QueryError] = []
@@ -1572,6 +1677,8 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
         try:
             turn = session.send()
         except LLMError as e:
+            if cancel.is_set():
+                raise Cancelled() from e
             raise AgentError(str(e)) from e
         usage["turns"] += 1
         for k in ("input", "output", "cache_read"):
@@ -1583,7 +1690,7 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
         if turn.stop == "max_tokens":
             raise AgentError("The AI answer was cut off. Try a narrower question.")
 
-        _debug(question, turn=turn_no, calls=[{"tool": c.name, "sql": str(c.args.get("sql", ""))[:400] or None,
+        _debug(question, turn=turn_no, ai_s=getattr(session, "timing", None), tokens=turn.usage, calls=[{"tool": c.name, "sql": str(c.args.get("sql", ""))[:400] or None,
                                                "search": c.args.get("search")} for c in turn.tool_calls]
                or None, text=(turn.text or "")[:300] if not turn.tool_calls else None)
         confirms = [c for c in turn.tool_calls if c.name == "confirm_answer"]
@@ -1615,7 +1722,16 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
             for extra in submits[1:]:
                 results.append((extra, "Ignored: submit only one answer.", True))
         elif not turn.tool_calls:
-            plan_raw = _plan_from_text(turn.text)
+            if short and lookups < 2 and (wanted := lean.lookup(turn.text)):
+                lookups += 1
+                say(f"Looking up “{wanted[1]}” in {wanted[0]}")
+                try:
+                    found = _tool_find_values(wanted[0], wanted[1], data_range)
+                except (sql_guard.GuardError, QueryError) as e:
+                    found = f"Error: {e}"
+                session.add_user(f"{found}\nNow reply in the form UNDERSTOOD, ```sql, TITLE, NOTE.")
+                continue
+            plan_raw = (lean.parse(turn.text, names) if short else None) or _plan_from_text(turn.text)
             if plan_raw is None and pending is not None:
                 say("Answer confirmed")
                 p_plan, p_sql, p_result, p_key = pending
@@ -1624,19 +1740,22 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
             if plan_raw is None and _REFUSAL_TEXT.search((turn.text or "").strip()):
                 plan_raw = {"status": "cannot_answer", "message": turn.text.strip()[:500], "understood": "", "sql": ""}
             if plan_raw is None:
-                session.add_user("Call the submit_answer tool with your answer. Do not answer in plain text.")
+                session.add_user("Reply in the form UNDERSTOOD, ```sql, TITLE, NOTE (or one ASK or CANNOT line)." if short
+                                 else "Call the submit_answer tool with your answer. Do not answer in plain text.")
                 continue
 
         if plan_raw is not None:
             plan = _normalize_plan(plan_raw)
             if last_plan is not None:
                 for k in ("understood", "title", "explanation", "assumptions"):
-                    if not plan[k]:
+                    if not plan[k] or (short and k == "explanation" and not plan_raw.get("explanation")):
                         plan[k] = last_plan[k]
                 if not plan["chart"].get("type"):
                     plan["chart"] = last_plan["chart"]
             if plan["status"] == "ok" and not plan["understood"]:
                 plan["understood"] = _fallback_understood(question, turns)
+            if plan["status"] == "ok" and not plan["title"]:
+                plan["title"] = " ".join(question.split()).rstrip("?. ")[:90]
             if plan["status"] == "ok":
                 last_plan = plan
             feedback = None
@@ -1655,11 +1774,11 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                             "write the query using the concept's app_label list (state your interpretation as an "
                             f"assumption), test it, and submit it.{ready} Only if it truly cannot be answered, submit "
                             f"{plan['status']} again with the reason and what can be answered instead.")
-            elif plan["status"] != "ok" and not ref_pushed and (refs := context.references(question, turns)):
+            elif plan["status"] != "ok" and not ref_pushed and (pushed := refs or context.references(question, turns)):
                 ref_pushed = True
                 say("Using the rows of the earlier answer")
                 feedback = ("Not accepted yet: the question can be answered without asking the user. " +
-                            " ".join(context.reference_lines(refs, wants_profile(question))) + " " + " ".join(shape_hints(question)) +
+                            " ".join(context.reference_lines(pushed, wants_profile(question))) + " " + " ".join(shape_hints(question)) +
                             " Write the query, test it, and submit it.")
             elif plan["status"] == "clarify" and not clarify_pushed and not asks_missing and _lazy_clarify(question, plan):
                 clarify_pushed = True
@@ -1710,56 +1829,22 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                         f_plan, f_sql, f_result = fallback
                         return Answer(plan=f_plan, sql=f_sql, result=f_result, steps=steps, usage=usage, tested=True)
                 return Answer(plan=plan, steps=steps, usage=usage)
+            elif plan_raw.get("bad_name"):
+                say("Fixing a name")
+                feedback = (f"Not accepted. {plan_raw['bad_name']}. Use a name that is under <resolved> or in the data "
+                            "guide, or filter the column directly (app_label, client_asn, requested_server).")
             elif not plan["sql"]:
                 feedback = "The answer has status ok but no SQL. Submit again with the tested SQL."
             else:
                 say("Checking the answer")
                 submitted_key = _norm_sql(plan["sql"])
-                if (fixed := _safe(expand_macros, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_metrics_prefix, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := repair_measures(plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_rank_measure, question, plan["sql"], turns)):
-                    plan["sql"] = fixed
-                    say("Ranking by the measure the question asks for")
-                if (fixed := _safe(fix_country_as_city, q_scope, plan["sql"])):
-                    plan["sql"] = fixed
-                    say("Counting all of Pakistan, not only records with an unknown city")
-                if (fixed := _safe(fix_location_column, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_rounded_order, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_brand_values, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_isp_groups, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_app_groups, plan["sql"], question)):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_user_count, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_background_included, plan["sql"], question)):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_identified_traffic, question, plan["sql"])):
-                    plan["sql"] = fixed
-                if (fixed := _safe(fix_packets_as_connections, q_scope, plan["sql"])):
-                    plan["sql"] = fixed
-                    say("Counting connections, not packets")
-                if (fixed := _safe(fix_per_user_numerator, q_scope, plan["sql"])):
-                    plan["sql"] = fixed
-                    say("Counting only identified people's records in the per-user average")
-                if (fixed := _safe(fix_people_share, q_scope, plan["sql"])):
-                    plan["sql"] = fixed
-                    say("Counting the share of people, not of data")
-                if (fixed := _safe(fix_limit_one, plan["sql"], question)):
-                    plan["sql"] = fixed
+                plan["sql"] = code_fixes(question, q_scope, plan["sql"], turns, say, typed)
                 if submitted_key in tested_sql:
                     tested_sql.add(_norm_sql(plan["sql"]))
                 try:
                     checked = sql_guard.check(plan["sql"])
                     say("Running the final query")
-                    result = db.cached_query(checked)
+                    result = db.cached_query(tune.late_details(checked), timeout=settings.chat_query_seconds)
                     # Fixes with one certain answer are made in code and the query run again (about a second)
                     # instead of sending it back to the model (about 25-40 s a round).
                     for label, problem, fixer in (
@@ -1781,7 +1866,7 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                             continue
                         try:
                             better_checked = sql_guard.check(better)
-                            better_result = db.cached_query(better_checked)
+                            better_result = db.cached_query(tune.late_details(better_checked), timeout=settings.chat_query_seconds)
                         except (sql_guard.GuardError, QueryError):
                             continue
                         if better_result.rows and not problem(better_result, better):
@@ -1809,6 +1894,13 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                                     "(position(subscriber_id, '_') = 0); give counts (uniqExact) instead of lists of "
                                     "every server, app or address per row unless the question asks for the lists; "
                                     "keep a LIMIT. Test it with run_sql, then submit.")
+                    elif short and failures[failed_key] > 1:
+                        restarts += 1
+                        if restarts > 2:
+                            break
+                        say("Writing the query again in another way")
+                        session = start_again(str(e)[:300])
+                        continue
                     elif failures[failed_key] > 1:
                         say("Fixing the query")
                         feedback = (f"Not accepted. You submitted the SAME SQL again and it fails the same way: {e}. "
@@ -1850,11 +1942,17 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                         period_flagged.add(key)
                         say("Fixing the dates")
                         feedback = wrong
-                    elif not ref_checked and (dropped := _safe(reference_dropped, question, plan["sql"], turns)):
+                    elif not ref_checked and (dropped := _safe(reference_dropped, question, plan["sql"], turns, refs)):
                         ref_checked = True
                         say("Using the rows of the earlier answer")
                         feedback = dropped
-                    elif not isp_checked and (no_name := _safe(entity_missing, question, plan["sql"], turns)):
+                    elif (stranger := _safe(wrong_person, question, plan["sql"])):
+                        # Never shown, not even as a draft, and checked on every round.
+                        ran = None
+                        say("Making sure it is about the right person")
+                        feedback = stranger
+                    elif not isp_checked and (no_name := _safe(entity_missing, question, plan["sql"], turns,
+                                                               _limited_to(refs, plan["sql"]))):
                         isp_checked = True
                         say("Adding the names the question gives")
                         feedback = no_name
@@ -1862,7 +1960,8 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                         labels_checked = True
                         say("Including every label of the app")
                         feedback = gaps
-                    elif not brand_checked and (brands := _safe(isp_split_in_ranking, result)):
+                    elif not brand_checked and not _GROUPS_BY_SUB.search(plan["sql"]) and (
+                            brands := _safe(isp_split_in_ranking, result)):
                         brand_checked = True
                         say("One row per ISP brand")
                         feedback = brands
@@ -1938,7 +2037,8 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                         subs_checked = True
                         say("Listing individual subscribers")
                         feedback = subs
-                    elif not place_checked and (wrong_place := place_mismatch(question, plan["sql"])):
+                    elif not place_checked and not _limited_to(refs, plan["sql"]) and (
+                            wrong_place := place_mismatch(question, plan["sql"])):
                         place_checked = True
                         say("Fixing the place")
                         feedback = wrong_place
@@ -2004,12 +2104,26 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                     else:
                         return Answer(plan=note_missing(align_period_text(plan, plan["sql"]), question), sql=checked, result=result, steps=steps, usage=usage,
                                       tested=key in tested_sql)
+            waited = time.monotonic() - started
             _debug(question, turn=turn_no, status=plan.get("status"), feedback=(feedback or "")[:400],
-                   sql=(plan.get("sql") or "")[:2000] or None)
+                   sql=(plan.get("sql") or "")[:2000] or None, waited=round(waited, 1))
+            if ran is not None and not extra_note:
+                # A query that runs is not held back while the AI improves it: it is shown as a draft once another
+                # round would pass the time a person should wait, and after three times that it is the answer.
+                shown = Answer(plan=note_missing(align_period_text(dict(ran[0]), ran[0]["sql"]), question), sql=ran[1],
+                               result=ran[2], steps=list(steps), usage=dict(usage), tested=ran[3] in tested_sql)
+                if waited > 3 * settings.time_budget:
+                    shown.plan["verification"] = {"status": "not_checked", "note": "The AI was still correcting this "
+                                                  f"query ({steps[-1].lower() if steps else 'last check'}) when it took too "
+                                                  "long. Check the period and filters before relying on it."}
+                    return shown
+                if preview is not None and not previewed and waited > 0.5 * settings.time_budget:
+                    previewed = True
+                    preview(_draft(shown, f"{steps[-1]}." if steps else ""))
             if submit_call is not None:
                 results.append((submit_call, feedback, True))
             else:
-                session.add_user(feedback)
+                session.add_user(lean.feedback(feedback) if short else feedback)
                 continue
 
         if results:
@@ -2066,7 +2180,7 @@ def profile_fallback(question: str, turns: list[dict] | None, data_range: dict):
            f"  AND start_time <  toUnixTimestamp('{(end + timedelta(days=1)).isoformat()} 00:00:00', '{tz}')\n"
            f"  AND subscriber_id IN ({id_list})\nGROUP BY subscriber_id")
     checked = sql_guard.check(sql)
-    result = db.cached_query(checked)
+    result = db.cached_query(tune.late_details(checked), timeout=settings.chat_query_seconds)
     if not result.rows:
         return None
     plan = {"understood": f"Stored details of the {len(ids)} subscriber(s) from the earlier answer, {_fmt_period(start, end)}.",
@@ -2108,7 +2222,7 @@ def identifier_fallback(question: str, turns: list[dict] | None, data_range: dic
     else:
         return None
     checked = sql_guard.check(sql)
-    result = db.cached_query(checked)
+    result = db.cached_query(tune.late_details(checked), timeout=settings.chat_query_seconds)
     if not result.rows:
         return None
     plan = {"understood": f"{title}, {_fmt_period(start, end)}.", "status": "ok", "title": title, "sql": sql,
@@ -2167,7 +2281,7 @@ def _answer_with_fallback(fallback, model_plan: dict, steps: list, usage: dict, 
     say(f"Answering with the standard {'count' if total else 'ranking'} of {name} apps")
     try:
         checked = sql_guard.check(sql)
-        result = db.cached_query(checked)
+        result = db.cached_query(tune.late_details(checked), timeout=settings.chat_query_seconds)
     except (sql_guard.GuardError, QueryError):
         return None
     if not result.rows:
@@ -2562,7 +2676,7 @@ def field_checks(question: str, sql: str, done: set) -> tuple[str, str, str] | N
         if (r := first("same_handset", "Matching the handset (IMEI)",
                        "Not accepted yet: 'the same phone' is the same handset, i.e. the same imei. Find the person's "
                        f"IMEIs and then everyone else on them: ... WHERE imei IN (SELECT DISTINCT imei FROM "
-                       f"wms_dist.ntc_ssl_log WHERE <same period> AND {who} AND imei != '') AND NOT ({who}) GROUP BY "
+                       f"{settings.full_table} WHERE <same period> AND {who} AND imei != '') AND NOT ({who}) GROUP BY "
                        "subscriber_id. Test, and submit again.")):
             return r
 
@@ -3205,7 +3319,8 @@ def fix_user_count(sql: str) -> str | None:
     if not _RAW_USER_COUNT.search(s):
         return s if s != orig else None
     if re.search(r"position\(\s*subscriber_id\s*,\s*'_'\s*\)\s*=\s*0|subscriber_id\s*(IN\s*\(|=\s*')", s, re.I):
-        s = re.sub(r"\buniq(?:Combined|HLL12|Theta)?\s*\(\s*subscriber_id\s*\)", "uniqExact(subscriber_id)", s)
+        s = re.sub(r"(?i)\buniq(?:Combined|HLL12|Theta)?\s*\(\s*subscriber_id\s*\)|\bcount\s*\(\s*DISTINCT\s+subscriber_id\s*\)",
+                   "uniqExact(subscriber_id)", s)
         return s if s != orig else None
     return _RAW_USER_COUNT.sub("uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0)", s)
 
@@ -3437,6 +3552,173 @@ def fix_metrics_prefix(sql: str) -> str | None:
 
 
 _ENTITY_GROUP = re.compile(r"(?is)\bGROUP\s+BY\s+(subscriber_id|imei|imsi|client_ip)\b")
+
+
+_ONLY_USERS = re.compile(r"(?is)^\s*SELECT\s+uniqExactIf\(subscriber_id,\s*position\(subscriber_id,\s*'_'\)\s*=\s*0\)"
+                         r"(?:\s+AS\s+\w+)?\s+FROM\b(?!.*\bSELECT\b)(.*?)\s+GROUP\s+BY\s+subscriber_id\s*(?:LIMIT\s+\d+)?\s*;?\s*$")
+
+
+_AGGREGATE = re.compile(r"(?i)\b(count|countIf|sum|sumIf|avg|avgIf|min|max|uniq\w*|quantile\w*|round)\s*\(")
+
+
+_UPLOAD_WORDS = re.compile(r"(?<![a-z])(uploads?|uploaded|uploading|uploaders?|uplink)(?![a-z])")
+_DOWNLOAD_WORDS = re.compile(r"(?<![a-z])(downloads?|downloaded|downloading|downloaders?|downlink)(?![a-z])")
+_BOTH_BYTES = re.compile(r"\(?\s*c2s_byte_num\s*\+\s*s2c_byte_num\s*\)?|\(?\s*s2c_byte_num\s*\+\s*c2s_byte_num\s*\)?")
+
+
+def fix_direction(question: str, sql: str) -> str | None:
+    """Only uploads (or only downloads) asked, but the SQL adds both directions: use the one asked. 2026-12-01: "only
+    uploads" was answered with all data of records that had an upload."""
+    q = (question or "").lower()
+    up, down = bool(_UPLOAD_WORDS.search(q)), bool(_DOWNLOAD_WORDS.search(q))
+    s = sql or ""
+    if up == down or re.search(r"(?<![a-z])(share|percent\w*|ratio|compare\w*|versus|vs|total data|data volume|both|"
+                               r"proportion|split)(?![a-z])|%", q):
+        return None
+    if "'" in "".join(re.findall(r"app_label\s*=\s*'[^']*upload[^']*'", s, re.I)):
+        return None  # an app label of that name, not the direction
+    one, other = ("c2s_byte_num", "s2c_byte_num") if up else ("s2c_byte_num", "c2s_byte_num")
+    if not _BOTH_BYTES.search(s) or re.search(rf"sum(?:If)?\(\s*{one}\s*[,)]", s):
+        return None  # the direction is there already, next to the total
+    new = re.sub(r"sum(If)?\(\s*(\()?\s*(?:c2s_byte_num\s*\+\s*s2c_byte_num|s2c_byte_num\s*\+\s*c2s_byte_num)(?(2)\s*\))",
+                 lambda m: f"sum{m.group(1) or ''}({one}", s)
+    new = re.sub(rf"(?i)\s+AND\s+(?:{one}|{other})\s*>\s*0(?!\.)\b", "", new)
+    word = "upload" if up else "download"
+    new = re.sub(r"\bvolume_(gb|mb|kb|tb)\b", rf"{word}_\1", new)
+    return new if new != s else None
+
+
+_FRIENDLY = {"loc": "address", "client_asn": "isp", "geo": "coordinates", "imsi": "imsi_list", "imei": "imei_list",
+             "client_ip": "ip", "requested_server": "websites", "app_label": "apps"}
+
+
+def fix_shadowing_alias(sql: str) -> str | None:
+    """LIST_OF(geo) AS geo hides the real column: every other use of geo (a distance, a city filter on loc) then reads
+    the list and fails. The alias gets another name."""
+    s = sql or ""
+    parts = re.split(r"(?i)\bFROM\b", s, maxsplit=1)
+    # FROM inside a scalar subquery of the SELECT list: cut at the first FROM outside brackets instead.
+    cut = next((m.start() for m in re.finditer(r"(?i)\bFROM\b", s) if s[:m.start()].count("(") == s[:m.start()].count(")")), None)
+    if cut is None or len(parts) != 2:
+        return None
+    head, rest = s[:cut], s[cut:]
+    items = _split_top(re.sub(r"(?i)^\s*SELECT\b", "", head))
+    columns = {c["name"] for c in dictionary.live_columns()}
+    renamed = {}
+    out = []
+    for item in items:
+        m = re.search(r"(?i)\bAS\s+(\w+)\s*$", item)
+        alias = m.group(1) if m else ""
+        uses = len(re.findall(rf"(?<![\w.']){re.escape(alias)}(?![\w'])", s)) if alias else 0
+        own = len(re.findall(rf"(?<![\w.']){re.escape(alias)}(?![\w'])", item)) if alias else 0
+        if alias in columns and _LISTED.search(item) and uses > own:
+            name = _FRIENDLY.get(alias, f"{alias}_list")
+            renamed[alias] = name
+            item = item[:m.start()] + f"AS {name}"
+        out.append(item)
+    if not renamed:
+        return None
+    order = next((m for m in re.finditer(r"(?i)\bORDER\s+BY\b", rest)
+                  if rest[:m.start()].count("(") == rest[:m.start()].count(")")), None)
+    if order:  # sorted by that column itself: by its new name (never inside a formula, which means the real column)
+        tail = rest[order.end():]
+        stop = next((m.start() for m in re.finditer(r"(?i)\bLIMIT\b", tail)
+                     if tail[:m.start()].count("(") == tail[:m.start()].count(")")), len(tail))
+        keys = []
+        for key in _split_top(tail[:stop]):
+            m = re.fullmatch(r"(?is)(\s*)(\w+)(\s+(?:ASC|DESC))?(\s*)", key)
+            keys.append(f"{m.group(1)}{renamed[m.group(2)]}{m.group(3) or ''}{m.group(4)}" if m and m.group(2) in renamed else key)
+        rest = rest[:order.end()] + ",".join(keys) + tail[stop:]
+    return "SELECT " + ",".join(out) + ("" if out[-1].endswith((" ", "\n")) else "\n") + rest
+
+
+_LISTED = re.compile(r"(?i)\b(group(?:Uniq)?Array(?:If)?|any(?:If|Last)?|anyLastIf|max(?:If)?|min(?:If)?|argM(?:ax|in))\s*\(")
+
+
+def fix_people_list(question: str, sql: str) -> str | None:
+    """A list of people keeps identified people only, BEFORE it runs: without that a month has 800 million groups of one
+    record each (2026-12-01: 90 s and no answer)."""
+    s = sql or ""
+    if not _GROUPS_BY_SUB.search(s) or len(re.findall(r"(?i)\bGROUP\s+BY\b", s)) != 1:
+        return None
+    if re.search(r"(?i)unidentified|anonymous|unknown (users?|subscribers?|people)", question or ""):
+        return None
+    if re.search(r"(?i)position\(\s*subscriber_id\s*,\s*'_'\s*\)|subscriber_id\s*(=|IN\s*\()\s*'|subscriber_id\s+(NOT\s+)?I?LIKE|"
+                 r"endsWith\(\s*loc\b|\bimsi\s*(=|IN)|\bimei\s*(=|IN)|\bclient_ip\s*(=|IN)", s):
+        if not re.search(r"(?i)subscriber_id\s+NOT\s+IN\b|subscriber_id\s*!=", s) or re.search(
+                r"(?i)position\(\s*subscriber_id", s):
+            return None
+        if re.search(r"endsWith\(\s*loc\b", s):
+            return None
+    return fix_list_identified(s)
+
+
+def fix_rank_not_distance(typed: str, sql: str) -> str | None:
+    """"Which of them used TikTok the most", asked after a list of people nearby, is ranked by usage: the AI kept the
+    distance order of the query it edited (2026-12-01)."""
+    t = (typed or "").lower()
+    if not re.search(r"(?<![a-z])(most|highest|top|heaviest|biggest|least|lowest|largest)(?![a-z])", t) or re.search(
+            r"(?<![a-z])(near|nearest|nearby|close|closest|distance|far|farthest|around|km)(?![a-z])", t):
+        return None
+    s = sql or ""
+    at = tune._top_level(s)
+    if not at or "ORDER BY" not in at or "SELECT" not in at or "FROM" not in at:
+        return None
+    end = at["LIMIT"][0] if "LIMIT" in at else len(s)
+    order = s[at["ORDER BY"][1]:end]
+    km = re.search(r"(?is)greatCircleDistance.*\bAS\s+(\w+)", s[at["SELECT"][1]:at["FROM"][0]])
+    first = _split_top(order)[0]
+    if "greatCircleDistance" not in first and not (km and re.fullmatch(rf"(?i)\s*{km.group(1)}(\s+ASC)?\s*", first)):
+        return None
+    way = "ASC" if re.search(r"(?<![a-z])(least|lowest)(?![a-z])", t) else "DESC"
+    measure = "count()" if _ASK_CONNECTIONS.search(t) else "sum(c2s_byte_num + s2c_byte_num)"
+    return f"{s[:at['ORDER BY'][1]]} {measure} {way}\n{s[end:]}"
+
+
+def fix_show_distance(sql: str) -> str | None:
+    """Sorted by the distance but not showing it: show it as km."""
+    s = sql or ""
+    if "greatCircleDistance" not in s:
+        return None
+    at = tune._top_level(s)
+    if not at or any(c not in at for c in ("SELECT", "FROM", "ORDER BY")):
+        return None
+    if "greatCircleDistance" in s[at["SELECT"][1]:at["FROM"][0]]:
+        return None
+    end = at["LIMIT"][0] if "LIMIT" in at else len(s)
+    keys = _split_top(s[at["ORDER BY"][1]:end])
+    i = next((k for k, key in enumerate(keys) if "greatCircleDistance" in key), None)
+    if i is None:
+        return None
+    m = re.fullmatch(r"(?is)\s*(.*?)(\s+(?:ASC|DESC))?\s*", keys[i])
+    keys[i] = f" km{m.group(2) or ''}"
+    head = s[:at["FROM"][0]].rstrip()
+    return f"{head},\n       {m.group(1)} AS km\n{s[at['FROM'][0]:at['ORDER BY'][1]]}{','.join(keys)}\n{s[end:]}"
+
+
+def fix_group_by_measure(sql: str) -> str | None:
+    """GROUP BY users (a measure's own alias) is an error in ClickHouse: take it out of the GROUP BY."""
+    s = sql or ""
+    groups = [m for m in re.finditer(r"(?is)\s+GROUP\s+BY\b(.*?)(?=\bHAVING\b|\bORDER\s+BY\b|\bLIMIT\b|;|$)", s)
+              if s[:m.start()].count("(") == s[:m.start()].count(")")]
+    if len(groups) != 1 or len(re.findall(r"(?i)\bSELECT\b", s)) != 1:
+        return None
+    head = re.split(r"(?i)\bFROM\b", s, maxsplit=1)[0]
+    measures = {m.group(2).lower() for m in re.finditer(r"(?is)(?:SELECT|,)\s*((?:[^,()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))+?)"
+                                                        r"\s+AS\s+(\w+)", head) if _AGGREGATE.search(m.group(1))}
+    keys = [k.strip() for k in _split_top(groups[0].group(1)) if k.strip()]
+    items = _split_top(re.sub(r"(?i)^\s*SELECT\b", "", head))
+    keep = [k for k in keys if k.lower() not in measures and not _AGGREGATE.match(k)
+            and not (k.isdigit() and 1 <= int(k) <= len(items) and _AGGREGATE.match(items[int(k) - 1].strip()))]
+    if len(keep) == len(keys):
+        return None
+    return s[:groups[0].start()] + (f"\nGROUP BY {', '.join(keep)}\n" if keep else "\n") + s[groups[0].end():]
+
+
+def fix_count_per_person(sql: str) -> str | None:
+    """SELECT users ... GROUP BY subscriber_id gives a 1 for every person: without the GROUP BY it is the number asked."""
+    m = _ONLY_USERS.match(sql or "")
+    return re.sub(r"(?is)\s+GROUP\s+BY\s+subscriber_id\s*(?:LIMIT\s+\d+)?\s*;?\s*$", "", sql) if m else None
 
 
 def fix_count_of_list(question: str, sql: str) -> str | None:
@@ -3702,6 +3984,16 @@ def people_share_not_people(question: str, sql: str) -> str | None:
             "Test, and submit again.")
 
 
+_ONE_ENDING = re.compile(r"(?<!OR )(?<!\()\bendsWith\(\s*loc\s*,\s*', ((?:[^'\\]|\\.)+?) Pakistan'\s*\)(?!\s*OR\s+endsWith)", re.I)
+
+
+def fix_city_endings(sql: str) -> str | None:
+    """A city filter the AI wrote by hand gets the team's form: with or without ' Pakistan' at the end."""
+    s = sql or ""
+    new = _ONE_ENDING.sub(lambda m: concepts.city_filter(f"{m.group(1)} Pakistan"), s)
+    return new if new != s else None
+
+
 def fix_location_column(sql: str) -> str | None:
     """Team decision 2026-11-27: location always comes from loc, never client_location. The city is the last part of
     loc ('House 443, Street 35, Town Ward, Lahore Pakistan' -> 'Lahore Pakistan'); records without loc
@@ -3712,9 +4004,9 @@ def fix_location_column(sql: str) -> str | None:
     city = concepts.LOC_CITY
     lit = r"'((?:[^'\\]|\\.)*)'"
     new = re.sub(rf"(?i)\bclient_location\s*(?:=|==)\s*{lit}",
-                 lambda m: f"endsWith(loc, ', {m.group(1)}')" if m.group(1) else "loc = ''", s)
+                 lambda m: concepts.city_filter(m.group(1)) if m.group(1) else "loc = ''", s)
     new = re.sub(rf"(?i)\bclient_location\s*(?:!=|<>)\s*{lit}",
-                 lambda m: f"NOT endsWith(loc, ', {m.group(1)}')" if m.group(1) else "loc != ''", new)
+                 lambda m: f"NOT {concepts.city_filter(m.group(1))}" if m.group(1) else "loc != ''", new)
     new = re.sub(r"(?i)\bclient_location\s+NOT\s+IN\s*\(", f"loc != '' AND {city} NOT IN (", new)
     # a bare city column in a select list gets a readable name
     new = re.sub(r"(?i)(\bSELECT\s+(?:DISTINCT\s+)?|,\s*)client_location(\s*(?:,|\bFROM\b))", rf"\1{city} AS city\2", new)
@@ -4256,16 +4548,31 @@ def _true_assumptions(assumptions: list[dict], sql: str) -> list[dict]:
     return out
 
 
-def resolved_names(question: str, data_range: dict, turns: list[dict] | None = None) -> list[str]:
+def resolved_names(question: str, data_range: dict, turns: list[dict] | None = None,
+                   refs: list[dict] | None = None, in_conversation: bool = False,
+                   names: dict[str, str] | None = None) -> list[str]:
     from datetime import timedelta
 
-    out = context.reference_lines(context.references(question, turns), wants_profile(question))
+    if in_conversation:
+        if names and "LAST_ROWS" in names:
+            r = refs[0]
+            out = [f"The question is about the {len(r['values'])} rows of the last answer (by {r['column']}: "
+                   f"{', '.join(r['values'][:3])}, ...). LAST_ROWS is the condition for exactly those: WHERE DAYS(...) AND "
+                   "LAST_ROWS. Keep the period of the last SQL, and its other filters when the new measure needs them."]
+        else:
+            out = context.reference_lines(refs or [])
+        if _PROFILE.search(question.lower()) and (wants_subscriber_list(question) or wants_profile(question)
+                                                  or any(r["column"] == "subscriber_id" for r in refs or [])):
+            out.append("Per subscriber (GROUP BY subscriber_id), next to every other column the question asks for: "
+                       + ", ".join(_profile_columns(question)) + ".")
+    else:
+        out = context.reference_lines(context.references(question, turns), wants_profile(question))
     kinds_of_app = concepts.match(question)
     for e in (_safe(catalog.entities, question) or []):
         if e.kind == "category" and kinds_of_app:
             continue
         out.append(e.line() + ("" if e.sure else " (possible meaning; use it only if it fits the question)"))
-    out += shape_hints(question)
+    out += shape_hints(question, details=not in_conversation)
     cat = concepts.catalogue()
     names = concepts.apps_in(question)
     calls = concepts.call_labels(question)
@@ -4358,7 +4665,7 @@ def _list_measure(question: str) -> tuple[str, str, str]:
     return "volume_mb", _SUB_VOLUME, "sum(c2s_byte_num + s2c_byte_num)"
 
 
-def shape_hints(question: str) -> list[str]:
+def shape_hints(question: str, details: bool = True) -> list[str]:
     out = []
     if wants_subscriber_list(question):
         name, expr, order = _list_measure(question)
@@ -4368,9 +4675,18 @@ def shape_hints(question: str) -> list[str]:
                    f"BY subscriber_id ORDER BY {order} DESC LIMIT <the number asked; 10 for 'the top user', so ties "
                    f"show; else 20>. Never count users per subscriber (always 1). If the amounts are tiny (one "
                    f"website), use KB (/ 1e3) instead of MB.")
-    if wants_profile(question):
-        q = (question or "").lower()
-        asked = [f for f, rx in (("arrayStringConcat(arraySort(groupUniqArrayIf(loc, loc != '')), ' | ') AS address", r"address|ghar|pata|location|live|rehta|where|kahan|area"),
+    if details and wants_profile(question):
+        asked = _profile_columns(question)
+        out.append("Answer shape: stored details of the given subscriber(s), one row each: SELECT subscriber_id, "
+                   + ", ".join(asked) + " ... GROUP BY subscriber_id. Return only these details (plus a measure the "
+                   "earlier answer had, if the question asks to keep it). loc is the house address or serving cell site; "
+                   "client_asn is the ISP.")
+    return out
+
+
+def _profile_columns(question: str) -> list[str]:
+    q = (question or "").lower()
+    return [f for f, rx in (("arrayStringConcat(arraySort(groupUniqArrayIf(loc, loc != '')), ' | ') AS address", r"address|ghar|pata|location|live|rehta|where|kahan|area"),
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(client_asn, client_asn != '')), ' | ') AS isp", r"isp|network|provider|operator"),
                                  (f"arrayStringConcat(arraySort(groupUniqArrayIf({concepts.LOC_CITY}, loc != '')), ' | ') AS city", r"city|shehar|location|where|kahan"),
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(imsi, imsi != '')), ' | ') AS imsi", r"imsi|sim"), ("arrayStringConcat(arraySort(groupUniqArrayIf(imei, imei != '')), ' | ') AS imei", r"imei|device|handset|phone set"),
@@ -4378,11 +4694,6 @@ def shape_hints(question: str) -> list[str]:
                                  ("arrayStringConcat(arraySort(groupUniqArrayIf(client_ip, client_ip != '')), ' | ') AS ip", r"(?<![a-z])ip(?![a-z])"),
                                  ("anyIf(cid, cid != '') AS cell_id, anyIf(lac, lac != '') AS lac", r"cell|tower"))
                  if re.search(rx, q)] or ["arrayStringConcat(arraySort(groupUniqArrayIf(loc, loc != '')), ' | ') AS address", "arrayStringConcat(arraySort(groupUniqArrayIf(client_asn, client_asn != '')), ' | ') AS isp", "arrayStringConcat(arraySort(groupUniqArrayIf(client_location, client_location != '')), ' | ') AS city"]
-        out.append("Answer shape: stored details of the given subscriber(s), one row each: SELECT subscriber_id, "
-                   + ", ".join(asked) + " ... GROUP BY subscriber_id. Return only these details (plus a measure the "
-                   "earlier answer had, if the question asks to keep it). loc is the house address or serving cell site; "
-                   "client_asn is the ISP.")
-    return out
 
 
 _GROUPS_BY_SUB = re.compile(r"GROUP\s+BY\s+(?:(?!\bHAVING\b|\bORDER\b|\bLIMIT\b)[^;()])*?(?<![\w.])subscriber_id\b"
@@ -4392,6 +4703,13 @@ _GROUPS_BY_SUB = re.compile(r"GROUP\s+BY\s+(?:(?!\bHAVING\b|\bORDER\b|\bLIMIT\b)
 def subscriber_shape(question: str, sql: str, result=None) -> str | None:
     s = sql or ""
     grouped = bool(_GROUPS_BY_SUB.search(s))
+    if grouped and re.search(r"uniq\w*\(\s*subscriber_id", s, re.I) and _HOW_MANY.search((question or "").lower()) \
+            and not wants_subscriber_list(question):
+        return ("Not accepted yet: the question asks for one number of people. Counting people inside GROUP BY "
+                "subscriber_id gives 1 for each. With a condition on each person's total: SELECT count() AS users FROM "
+                "(SELECT subscriber_id FROM ... WHERE <period and filters> AND position(subscriber_id, '_') = 0 GROUP BY "
+                "subscriber_id HAVING <the condition, e.g. sum(c2s_byte_num + s2c_byte_num) > 5e8, or countIf(<the app>) = 0 "
+                "for people who did not use it>). Without such a condition: no GROUP BY at all.")
     if grouped and re.search(r"uniq\w*\(\s*subscriber_id", s, re.I):
         return ("Not accepted yet: the SQL groups by subscriber_id and counts users inside each group, which is always 1, "
                 "so the order means nothing. For a list of subscribers, measure each one by data volume "
@@ -4441,12 +4759,26 @@ def fix_list_identified(sql: str) -> str | None:
     return None
 
 
-def entity_missing(question: str, sql: str, turns: list[dict] | None = None) -> str | None:
+def wrong_person(question: str, sql: str) -> str | None:
+    """The question names a subscriber, phone, IP, IMSI or IMEI that the SQL does not use at all."""
+    s = (sql or "").lower()
+    gone = [e for e in catalog.entities(question) if e.kind in ("subscriber", "ip", "imsi", "imei") and e.sure
+            and e.values and not any(v.lower() in s for v in e.values)]
+    if not gone:
+        return None
+    others = [v for v in re.findall(r"(?i)\bsubscriber_id\s*(?:=|IN\s*\()\s*'([^']+)'", sql or "")]
+    return ("Not accepted: the question is about " + ", ".join(e.name for e in gone)
+            + (f", but the SQL is about {', '.join(others[:3])}, somebody else" if others else ", but the SQL does not use it")
+            + ". Use " + " AND ".join(e.sql for e in gone) + " (or KM_FROM('" + gone[0].values[0] + "') for people near it), "
+            "instead of any other id, test, and submit again.")
+
+
+def entity_missing(question: str, sql: str, turns: list[dict] | None = None, limited: bool = False) -> str | None:
     s = (sql or "").lower()
     missing = []
     one_city = concepts.city_in(question)
     for e in catalog.entities(question):
-        if not e.sure or not e.values:
+        if not e.sure or not e.values or (limited and e.kind in ("city", "region", "area", "road", "isp")):
             continue
         if e.kind == "city" and e.name == one_city:
             continue
@@ -4480,8 +4812,15 @@ def isp_missing(question: str, sql: str) -> str | None:
             "filter, put it in the understood question and title, test, and submit again.")
 
 
-def reference_dropped(question: str, sql: str, turns: list[dict]) -> str | None:
-    refs = context.references(question, turns)
+def _limited_to(refs: list[dict], sql: str) -> bool:
+    """The SQL keeps only the given rows of the last answer: their place and provider are already decided by that."""
+    return bool(refs) and refs[0]["column"] == "subscriber_id" and all(f"'{v}'" in (sql or "") for v in refs[0]["values"])
+
+
+def reference_dropped(question: str, sql: str, turns: list[dict], known: list[dict] | None = None) -> str | None:
+    if known and len(known[0]["values"]) > 3:
+        return None  # the whole list: running the earlier query again with more columns is as good as naming each
+    refs = known or context.references(question, turns)
     if not refs:
         return None
     r = refs[0]

@@ -98,7 +98,7 @@ def test_second_refusal_on_a_concept_question_is_answered_by_the_system(monkeypa
                      Turn("", [ToolCall("b", "submit_answer", refuse)], "tool_use")])
 
     class DB(FakeDB):
-        def cached_query(self, sql, max_rows=None, params=None, ttl=600):
+        def cached_query(self, sql, max_rows=None, params=None, ttl=600, timeout=None):
             self.queries.append(sql)
             return QueryResult([{"name": "app", "type": "String"}, {"name": "users", "type": "UInt64"}],
                                [["Xhamster", 101780], ["Pornhub", 21797]], 0.3, 1000, 0)
@@ -161,7 +161,7 @@ def test_count_question_fallback_gives_one_total(monkeypatch):
     s = FakeSession([Turn("", [ToolCall(i, "submit_answer", refuse)], "tool_use") for i in "abc"])
 
     class DB(FakeDB):
-        def cached_query(self, sql, max_rows=None, params=None, ttl=600):
+        def cached_query(self, sql, max_rows=None, params=None, ttl=600, timeout=None):
             self.queries.append(sql)
             return QueryResult([{"name": "app_group", "type": "String"}, {"name": "users", "type": "UInt64"}],
                                [["tiktok", 25000]], 0.3, 1000, 0)

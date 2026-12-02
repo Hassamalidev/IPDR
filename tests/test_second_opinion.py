@@ -56,7 +56,7 @@ def first_answer(rows):
 def test_agreeing_second_query_marks_the_answer_checked(monkeypatch):
     seen = {}
 
-    def fake_answer(q, turns, cfg, rng, step, cancel=None, extra_note=""):
+    def fake_answer(q, turns, cfg, rng, step, cancel=None, extra_note="", **kw):
         seen["note"] = extra_note
         return Answer(plan={"understood": "u2", "sql": "SELECT 2"}, sql="SELECT 2", result=R(["n"], [[243]]),
                       usage={"turns": 3})

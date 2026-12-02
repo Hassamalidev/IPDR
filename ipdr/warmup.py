@@ -52,10 +52,17 @@ def warm(reason: str = "") -> dict:
             head = full.split("</context>", 1)[0] + "</context>"
         except Exception:
             pass
-        session = llm.open_session(cfg, context.sql_system_prompt(dictionary.render_for_prompt()),
-                                   context.sql_tools(dictionary.string_columns()), head)
-        body = {"model": cfg.model, "messages": session.messages, "tools": session.tools, "tool_choice": "auto",
-                "max_tokens": 1, "stream": False, "keep_alive": "30m"}
+        from . import lean
+        short = lean.enabled(cfg)
+        guide = dictionary.render_for_prompt(short=short)
+        if short:
+            from . import shorthand
+            head = shorthand.compress(head)
+        session = llm.open_session(cfg, lean.system_prompt(guide) if short else context.sql_system_prompt(guide),
+                                   [] if short else context.sql_tools(dictionary.string_columns()), head)
+        body = {"model": cfg.model, "messages": session.messages, "max_tokens": 1, "stream": False, "keep_alive": "30m"}
+        if session.tools:
+            body.update(tools=session.tools, tool_choice="auto")
         from .llm import openai_llm
         started = time.time()
         # One request per parallel attempt at the same time: a server with parallel slots keeps a cache per slot, so
@@ -101,10 +108,7 @@ def warm_later(reason: str, delay: float = 0.5) -> None:
 
 def keep_warm(is_busy) -> None:
     """Background loop: warm at start, then every IDLE_EVERY seconds while nobody is waiting for an answer."""
-    if not enabled():
-        return
-
-    def loop():
+    def loop():  # runs even when not enabled(): the AI server may be set later in .env
         time.sleep(5)
         warm("startup")
         while True:

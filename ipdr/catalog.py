@@ -70,7 +70,9 @@ def _query_catalogue() -> dict:
 def load(refresh: bool = False) -> dict:
     global _data
     with _lock:
-        if _data is not None and not refresh and time.time() - _data.get("built", 0) < MAX_AGE:
+        which = settings.db_identity
+        if (_data is not None and not refresh and time.time() - _data.get("built", 0) < MAX_AGE
+                and _data.get("db") == which):
             return _data
         cached = None
         if CACHE.exists():
@@ -78,13 +80,17 @@ def load(refresh: bool = False) -> dict:
                 cached = json.loads(CACHE.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 cached = None
+        if cached and cached.get("db") != which:
+            cached = None  # names from another database
         if cached and not refresh and time.time() - cached.get("built", 0) < MAX_AGE:
             _data = cached
             _index.cache_clear()
             _vocabulary.cache_clear()
             return _data
         try:
-            fresh = _query_catalogue()
+            fresh = {**_query_catalogue(), "db": which}
+            if settings.db_identity != which:
+                raise RuntimeError("the database settings changed meanwhile")
             CACHE.write_text(json.dumps(fresh, ensure_ascii=False), encoding="utf-8")
             _data = fresh
         except Exception as e:
@@ -102,7 +108,7 @@ def warm() -> None:
 def set_data(data: dict) -> None:
     global _data
     with _lock:
-        _data = {"built": time.time() + 10 ** 9, **data}
+        _data = {"built": time.time() + 10 ** 9, "db": settings.db_identity, **data}
         _index.cache_clear()
         _vocabulary.cache_clear()
 

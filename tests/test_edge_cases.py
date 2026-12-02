@@ -256,7 +256,7 @@ def test_background_traffic_in_top_apps_is_sent_back(monkeypatch):
     from tests.test_agent_loop import FakeDB, FakeSession, plan, RANGE, GOOD_SQL
 
     class DB(FakeDB):
-        def cached_query(self, sql, max_rows=None, params=None, ttl=600):
+        def cached_query(self, sql, max_rows=None, params=None, ttl=600, timeout=None):
             self.queries.append(sql)
             rows = [["TikTok", 9]] if "NOT IN" in sql else [["SSL", 10], ["TikTok", 9]]
             return QueryResult([{"name": "app", "type": "String"}, {"name": "users", "type": "UInt64"}], rows, 0.1, 1, 0)

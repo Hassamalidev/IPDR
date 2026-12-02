@@ -49,13 +49,16 @@ class AnthropicSession:
             for t in tools
         ]
         self.messages: list[dict] = [{"role": "user", "content": user}]
+        self.max_tokens = 0
+        self.temperature = None
+        self.on_text = None
 
     def send(self) -> Turn:
         kwargs = {
             "model": self.cfg.model,
             "max_tokens": 16000,
             "system": self.system,
-            "tools": self.tools,
+            **({"tools": self.tools} if self.tools else {}),
             "messages": self.messages,
             "cache_control": {"type": "ephemeral"},
         }

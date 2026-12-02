@@ -242,6 +242,13 @@ def update_message_data(mid: str, **fields) -> dict | None:
     return msg
 
 
+def replace_message(mid: str, kind: str, content: str, data: dict) -> dict | None:
+    with connect() as c:
+        c.execute("UPDATE messages SET kind = ?, content = ?, data = ? WHERE id = ?",
+                  (kind, content, json.dumps(data, ensure_ascii=False, default=str), mid))
+    return get_message(mid)
+
+
 def recent_turns(cid: str, limit: int = 4) -> list[dict]:
     with connect() as c:
         rows = c.execute(

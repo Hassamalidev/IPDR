@@ -20,7 +20,7 @@ def ans(sql, rows, cols=("value",)):
 
 def script(monkeypatch, by_brief: dict, delays: dict | None = None, seen: list | None = None):
     """by_brief: attempt index -> Answer or Exception (attempt i uses ATTEMPT_BRIEFS[i])."""
-    def fake(question, turns, cfg, data_range, step, cancel=None, extra_note="", turn_limit=None):
+    def fake(question, turns, cfg, data_range, step, cancel=None, extra_note="", turn_limit=None, **kw):
         i = agent.ATTEMPT_BRIEFS.index(extra_note)
         if seen is not None:
             seen.append(i)
@@ -127,7 +127,7 @@ def test_slow_attempts_are_not_waited_for_forever(monkeypatch):
 def test_extra_attempts_get_fewer_rounds(monkeypatch):
     limits = {}
 
-    def fake(question, turns, cfg, data_range, step, cancel=None, extra_note="", turn_limit=None):
+    def fake(question, turns, cfg, data_range, step, cancel=None, extra_note="", turn_limit=None, **kw):
         limits[agent.ATTEMPT_BRIEFS.index(extra_note)] = turn_limit
         return ans("x", [[1]])
     monkeypatch.setattr(agent, "_answer", fake)

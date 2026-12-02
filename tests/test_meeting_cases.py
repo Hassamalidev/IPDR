@@ -174,7 +174,7 @@ def test_meeting_follow_up_end_to_end(monkeypatch):
         return session
 
     class DB:
-        def cached_query(self, sql, max_rows=None, params=None, ttl=600):
+        def cached_query(self, sql, max_rows=None, params=None, ttl=600, timeout=None):
             return QueryResult([{"name": "subscriber_id", "type": "String"}, {"name": "address", "type": "String"},
                                 {"name": "isp", "type": "String"}],
                                [["923869624946", "House 1344, Street 2, Sector C, Multan Pakistan", "PMCL LDI IP TRANSIT"]],

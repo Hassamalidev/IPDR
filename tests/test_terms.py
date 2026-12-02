@@ -37,7 +37,7 @@ def test_terms_api_and_prompt(client):
 def test_understood_is_required_and_kept(client, monkeypatch):
     assert "understood" in context.PLAN_SCHEMA["required"]
 
-    def fake_answer(question, turns, cfg, rng, step, cancel):
+    def fake_answer(question, turns, cfg, rng, step, cancel, **kw):
         return agent.Answer(plan={"understood": "Which apps had the most identified users in Karachi from 2 to 8 Nov 2026?",
                                   "status": "clarify", "title": "Which Karachi?", "sql": "", "explanation": "",
                                   "assumptions": [], "chart": {"type": "", "x": "", "y": "", "series": ""},

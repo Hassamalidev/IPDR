@@ -48,7 +48,8 @@ _vocab = {"at": 0.0, "text": ""}
 
 
 def vocabulary() -> str:
-    if _vocab["text"] and time.time() - _vocab["at"] < 3600:
+    which = settings.db_identity
+    if _vocab["text"] and time.time() - _vocab["at"] < 3600 and _vocab.get("db", which) == which:
         return _vocab["text"]
     apps, cities = list(FALLBACK_APPS), list(FALLBACK_CITIES)
     try:
@@ -65,7 +66,7 @@ def vocabulary() -> str:
     text = ("Questions about mobile network usage records (IPDR) in Pakistan. "
             f"Apps: {', '.join(apps)}. Cities: {', '.join(cities)}. Areas: {', '.join(AREAS)}. "
             "Terms: users, subscribers, connections, data volume, GB, last week, yesterday, per hour, per day.")
-    _vocab.update(at=time.time(), text=text)
+    _vocab.update(at=time.time(), text=text, db=which)
     return text
 
 

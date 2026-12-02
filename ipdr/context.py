@@ -218,6 +218,8 @@ _EXAMPLE_VALUES = [
     (re.compile(r"(?<![\w.])(app_label)\s+LIKE\s+'[^']*'", re.I), r"\1 IN (<the app's labels>)"),
     (re.compile(r"(?<![\w.])(?<!NOT )(client_location)\s+IN\s*\(\s*'[^)]*\)", re.I), r"\1 IN ('<City> Pakistan', ...)"),
     (re.compile(r"(?<![\w.])(client_location)\s*=\s*'[^']*'", re.I), r"\1 = '<City> Pakistan'"),
+    (re.compile(r"\(\s*endsWith\(\s*loc\s*,\s*', [^']*'\s*\)\s*OR\s*endsWith\(\s*loc\s*,\s*', [^']*'\s*\)\s*\)", re.I),
+     "(endsWith(loc, ', <City> Pakistan') OR endsWith(loc, ', <City>'))"),
     (re.compile(r"endsWith\(\s*loc\s*,\s*', [^']*'\s*\)", re.I), "endsWith(loc, ', <City> Pakistan')"),
     (re.compile(r"(?<![\w.])(?<!NOT )(client_asn)\s+IN\s*\(\s*'[^)]*\)", re.I), r"\1 IN (<the ISP's stored names>)"),
     (re.compile(r"(?<![\w.])(client_asn)\s*=\s*'[^']*'", re.I), r"\1 = '<ISP stored name>'"),
@@ -451,6 +453,43 @@ def references(question: str, turns: list[dict] | None) -> list[dict]:
                 return [{"column": stored, "values": values, "turn": d.get("title", ""), "single": single,
                          "of": len(rows)}]
     return []
+
+
+def row_references(msg: dict, rows_at: list[int], question: str = "") -> list[dict]:
+    """The values that identify the given rows of an earlier answer, in the column the question is about (else the
+    first column that names something): the same form `references` gives."""
+    d = msg.get("data") or {}
+    res = d.get("result") or {}
+    cols = [c["name"] for c in res.get("columns", [])]
+    rows = res.get("rows") or []
+    if not rows or not cols:
+        return []
+    found = _id_columns(d.get("sql", ""), cols)
+    found.update({c: col for c, col in _columns_by_values(cols, rows).items() if c not in found})
+    for i, c in enumerate(cols):
+        if c.lower() in ("hour", "hour_of_day"):
+            found.setdefault(c, "__hour")
+        elif c.lower() in ("day", "date") or re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(rows[0][i])):
+            found.setdefault(c, "__day")
+    if not found:
+        ids = re.search(r"subscriber_id\s*(?:IN\s*\(([^)]*)\)|=\s*'([^']+)')", d.get("sql", ""), re.I)
+        values = re.findall(r"'([^']+)'", (ids.group(1) or f"'{ids.group(2)}'")) if ids else []
+        return [{"column": "subscriber_id", "values": values, "turn": d.get("title", ""), "single": len(values) <= 2,
+                 "of": len(values)}] if values else []
+    # "these apps", "the second city": the noun right after the pointing word picks the column.
+    pointed = re.findall(r"(?:this|that|these|those|same|first|second|third|fourth|fifth|last)\s+(?:\d+\s+)?([a-z]+)",
+                         (question or "").lower())
+    asked = [col for w in pointed for rx, kinds in _REF_KINDS if rx.fullmatch(w) for col in kinds]
+    name = next((c for k in asked for c in cols if found.get(c) == k), None)
+    if name is None and "subscriber_id" in found.values():
+        name = next(c for c in cols if found.get(c) == "subscriber_id")
+    name = name or next(c for c in cols if c in found)
+    i = cols.index(name)
+    values = [str(rows[k][i]) for k in rows_at if k < len(rows) and rows[k][i] not in (None, "")
+              and not (found[name] == "subscriber_id" and "_" in str(rows[k][i]))]
+    values = list(dict.fromkeys(values))[:50]
+    return [{"column": found[name], "values": values, "turn": d.get("title", ""), "single": len(values) == 1,
+             "of": len(rows)}] if values else []
 
 
 def _stored_values(column: str, values: list[str]) -> list[str]:
@@ -731,16 +770,31 @@ def retry_target(question: str, turns: list[dict]) -> str | None:
     return last if last and not answered else None
 
 
-def sql_user_message(question: str, data_range: dict, today: str, turns: list[dict], examples: list[dict],
-                     resolved: list[str] | None = None) -> str:
-    lines = [
+def context_block(data_range: dict, today: str = "") -> list[str]:
+    from datetime import date
+    return [
         "<context>",
         f"Data available from {data_range.get('first', '?')[:16]} to {data_range.get('last', '?')[:16]} (Pakistan time).",
-        f"Last complete day: {data_range.get('last_full_day', '?')}. Today's calendar date: {today}.",
+        f"Last complete day: {data_range.get('last_full_day', '?')}. Today's calendar date: "
+        f"{today or date.today().isoformat()}.",
         *date_helpers(data_range),
         "</context>",
     ]
-    if turns:
+
+
+def sql_user_message(question: str, data_range: dict, today: str, turns: list[dict], examples: list[dict],
+                     resolved: list[str] | None = None, talk=None, short: bool = False) -> str:
+    lines = context_block(data_range, today)
+    if talk is not None and talk.related:
+        from . import dialogue
+        lines += ["<conversation>", *dialogue.conversation(talk.turns, sql=True), "</conversation>",
+                  "<follow_up_rule>The question below continues this conversation and is already written out in full. "
+                  "When it is the last question with a change, edit the last SQL: keep its columns, filters, grouping "
+                  "and dates, and change only what the question changes. When it is a different question, write a new "
+                  "query." + (" The question is already understood: begin the reply with ```sql, without UNDERSTOOD."
+                              if short else "") + "</follow_up_rule>",
+                  f"<typed>{talk.asked}</typed>"]
+    elif turns:
         lines.append("<conversation_so_far>")
         pending_user = None
         i = 0

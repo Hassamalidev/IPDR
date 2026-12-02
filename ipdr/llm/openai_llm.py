@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 import requests
 
@@ -128,12 +129,23 @@ class OpenAISession:
             for t in tools
         ]
         self.messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        self.max_tokens = 0                # 0: the server's own limit
+        self.temperature: float | None = None
+        self.timing: dict = {}             # seconds to the first word and in total, of the last call
+        self.on_text = None                # called with the text so far while it is being written
 
     def _request(self) -> tuple[dict, str, dict]:
-        body = {"model": self.cfg.model, "messages": self.messages, "tools": self.tools, "tool_choice": "auto",
-                "stream": True}
+        body = {"model": self.cfg.model, "messages": self.messages, "stream": True}
+        if self.tools:
+            body.update(tools=self.tools, tool_choice="auto")
+        if self.max_tokens:
+            body["max_tokens"] = self.max_tokens
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
         if self.cfg.provider in ("openai", "ollama"):
             body["stream_options"] = {"include_usage": True}
+        began = time.monotonic()
+        self.timing = {}
         try:
             resp = net.post(_base(self.cfg) + "/chat/completions", headers=_headers(self.cfg), json=body,
                                  timeout=(20, 300), stream=True)
@@ -158,6 +170,8 @@ class OpenAISession:
         throttle = progress.Throttle(0.5)
         try:
             for line in resp.iter_lines(decode_unicode=True):
+                if progress.cancelled():  # Stop: closing the stream makes the AI server stop writing too
+                    raise LLMError("Stopped.")
                 if written and throttle.ready():
                     progress.emit(kind="ai", phase="writing", chars=written)
                 if not line or not line.startswith("data:"):
@@ -173,9 +187,13 @@ class OpenAISession:
                     usage = chunk["usage"]
                 for ch in chunk.get("choices") or []:
                     delta = ch.get("delta") or {}
+                    if "first" not in self.timing:
+                        self.timing["first"] = round(time.monotonic() - began, 1)
                     if delta.get("content"):
                         parts.append(delta["content"])
                         written += len(delta["content"])
+                        if self.on_text is not None:
+                            self.on_text("".join(parts))
                     for tc in delta.get("tool_calls") or []:
                         written += len(str((tc.get("function") or {}).get("arguments") or ""))
                         c = calls.setdefault(tc.get("index", len(calls)),
@@ -205,6 +223,7 @@ class OpenAISession:
                 pass
         except requests.RequestException:
             resp.close()
+        self.timing["total"] = round(time.monotonic() - began, 1)
         msg = {"content": "".join(parts)}
         if calls:
             msg["tool_calls"] = [calls[i] for i in sorted(calls)]

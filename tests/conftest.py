@@ -4,12 +4,19 @@ from pathlib import Path
 
 _tmp = Path(tempfile.mkdtemp(prefix="ipdr-test-"))
 os.environ["IPDR_STORE_PATH"] = str(_tmp / "test.sqlite3")
+# The tests run the same with or without a .env; no test needs a real database.
+os.environ["CH_URL"] = "http://127.0.0.1:9"
+os.environ["CH_USER"] = "test"
+os.environ["CH_PASSWORD"] = ""
+os.environ["CH_DATABASE"] = "wms_dist"
+os.environ["IPDR_TABLE"] = "ntc_ssl_log"
 os.environ.setdefault("IPDR_API_KEY", "")
 os.environ["IPDR_PROVIDER"] = "anthropic"
 os.environ["IPDR_MODEL"] = "claude-opus-5-5"
 os.environ["IPDR_BASE_URL"] = ""
 os.environ["IPDR_SECOND_OPINION"] = "off"  # scripted model turns; the second opinion has its own tests
 os.environ["IPDR_ATTEMPTS"] = "1"  # scripted model turns; the vote has its own tests
+os.environ["IPDR_CONVERSATION"] = "off"  # scripted model turns; test_dialogue.py tests it
 os.environ["IPDR_ASK_FIRST"] = "off"  # questions without a period would be asked back; ask_first has its own tests
 
 from ipdr import main, store

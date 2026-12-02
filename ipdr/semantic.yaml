@@ -152,7 +152,7 @@ location:
   city_level:
     expression: "splitByString(', ', loc)[-1] (the last part of loc)"
     format: "'<City> Pakistan', e.g. 'Karachi Pakistan', 'Lahore Pakistan', 'Islamabad Pakistan'"
-    filter_one_city: "endsWith(loc, ', Lahore Pakistan')"
+    filter_one_city: "(endsWith(loc, ', Lahore Pakistan') OR endsWith(loc, ', Lahore')) - the city part with or without the country; never a keyword anywhere in loc (Rawal... matches Rawalpindi and Rawalakot, and roads are named after cities)"
     filter_several: "splitByString(', ', loc)[-1] IN ('Karachi Pakistan', 'Lahore Pakistan')"
     group_by_city: "splitByString(', ', loc)[-1] AS city ... WHERE loc != '' ... GROUP BY city"
     coverage: Identified subscribers only (loc is empty on unidentified records). About 155 values.
@@ -285,7 +285,7 @@ query_rules:
   - Pick the unit that fits the size, so values never show as 0.00 - GB for a city or an app over days, MB for one subscriber, KB for one website per person. ORDER BY the unrounded expression (sum(c2s_byte_num + s2c_byte_num)), never a rounded alias, or small values tie and the order is arbitrary.
   - For time series, the time column comes first, then an optional breakdown column (at most 8 values), then the measure.
   - For maps, return lon and lat columns as Float64 plus a label column and one measure.
-  - Use ILIKE for text matching on loc, requested_server and server_asn. Use exact = or IN for app_label, app_category and client_asn (and endsWith(loc, ', <City> Pakistan') for a city) after you have checked the values (isp_names or find_values).
+  - Use ILIKE for text matching on loc, requested_server and server_asn. Use exact = or IN for app_label, app_category and client_asn (and (endsWith(loc, ', <City> Pakistan') OR endsWith(loc, ', <City>')) for a city) after you have checked the values (isp_names or find_values).
   - Return subscriber lists (subscriber_id, imsi, imei) only when the question asks for people ("top users", "who used", "which numbers") or about specific subscribers; then only identified ones (position(subscriber_id, '_') = 0).
   - Rankings of websites leave out records with no hostname (requested_server != ''); rankings of ISPs leave out client_asn = ''.
 

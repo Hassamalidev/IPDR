@@ -9,10 +9,19 @@ fit the result, the SQL (editable), and on request a short written conclusion. C
 ```
 pip install -r requirements.txt
 copy .env.example .env        (fill in the ClickHouse login; an AI key is optional here)
+python -m ipdr.check          (tests the database connection and says what is wrong)
 python -m uvicorn ipdr.main:app --port 8000
 ```
 
 Open http://127.0.0.1:8000, go to **Settings**, choose an AI provider and paste your key.
+
+`.env` is not on GitHub, so every computer needs its own. The database address and login come only from
+there (`CH_URL` or `CH_HOST`/`CH_PORT`, `CH_USER`, `CH_PASSWORD`, `CH_DATABASE`, `IPDR_TABLE`). With
+`CH_URL=http://localhost:8123`, the SSH tunnel to the database must be open on that same computer.
+A saved change in `.env` is used from the next request, without a restart (a page shows it within two
+minutes, or at once after a reload). Only `IPDR_STORE_PATH` and `IPDR_ANSWER_CACHE` need a restart. A real
+environment variable with the same name wins over `.env`, and an AI provider or model saved on the Settings
+page wins in that browser.
 
 Tests: `python -m pytest -q` (offline: the AI and, where needed, the database are replaced by fakes).
 
@@ -54,6 +63,15 @@ used only for the server's default provider (`IPDR_PROVIDER`), never for another
 
 ## How a question is answered
 
+0. In a conversation, the AI first reads the whole chat (`dialogue.py`): it restates the message as one complete
+   question ("also their ISP" becomes the last question plus the ISP) and says which rows of the last answer it is
+   about. Every later step works on that question, and the query step edits the last SQL. Words such as
+   "yesterday" are always worked out by the app, not by the AI.
+   With a self-hosted model the AI replies in a short form (`lean.py`) and writes queries with short names for the
+   team's definitions (`shorthand.py`): `USERS`, `DAYS('2026-11-03', '2026-11-09')`, `APP('tiktok')`,
+   `ISP('ptcl')`, `IN_CITY('Lahore')`, `LAST_ROWS`. They are filled in from semantic.yaml, app_concepts.yaml and
+   isps.yaml before anything is checked or run. The query starts while the AI is still writing the title. An answer
+   that is still being corrected or double-checked is shown as a draft after `IPDR_TIME_BUDGET` / 2 seconds.
 1. The model gets the instructions, the data dictionary and the team's terms (cacheable), plus the data's
    date range, the last few turns of the chat, and up to four reference queries from answers marked as correct.
    It first rewrites the question, however messy (typos, short forms, Urdu or Roman Urdu, missing details),
@@ -116,6 +134,9 @@ ipdr/
   agent.py         question -> tested SQL loop; conclusions
   explore.py       Explore page: filters -> parameterised SQL (no user text ever becomes SQL)
   llm/             provider adapters: anthropic_llm.py (SDK), openai_llm.py (OpenAI-compatible HTTP)
+  dialogue.py      reads a message in its conversation: the complete question, and the rows it is about
+  lean.py          the short reply form for self-hosted models
+  shorthand.py     short names for the team's definitions, both ways (compress / expand)
   context.py       instructions, tool definitions, per-question context
   dictionary.py    built-in + uploaded field descriptions, merged with the live table columns
   retrieval.py     finds the verified examples most similar to a question

@@ -44,7 +44,7 @@ def test_server_key_never_used_for_another_provider(monkeypatch):
 def test_chat_stream_creates_conversation_and_stores_answer(client, monkeypatch):
     seen = {}
 
-    def fake_answer(question, turns, cfg, rng, step, cancel):
+    def fake_answer(question, turns, cfg, rng, step, cancel, **kw):
         seen["key"] = cfg.api_key
         seen["turns"] = turns
         step("Testing the query")
@@ -141,7 +141,7 @@ def test_interrupted_question_is_marked_and_continue_answers_it(client, monkeypa
 
     seen = {}
 
-    def fake_answer(question, turns, cfg, rng, step, cancel):
+    def fake_answer(question, turns, cfg, rng, step, cancel, **kw):
         seen["question"], seen["turns"] = question, turns
         return agent.Answer(plan={"status": "ok", "title": "Entertainment apps", "sql": "SELECT 1", "explanation": "e",
                                   "assumptions": [], "chart": {"type": "bar", "x": "app", "y": "users", "series": ""},

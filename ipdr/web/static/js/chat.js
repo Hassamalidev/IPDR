@@ -15,6 +15,8 @@ const chat = {
   running: null,
   runConv: null,
   pending: null,
+  draft: null,   // an answer already on screen that is still being checked
+  finished: null, // resolves when the running question is done
   list: [],
 };
 
@@ -203,6 +205,9 @@ export async function showChat(id) {
 function autosize() {
   input.style.height = "auto";
   input.style.height = `${Math.min(input.scrollHeight, 220)}px`;
+  const asking = chat.draft && input.value.trim();
+  if (chat.running) sendBtn.innerHTML = icon(asking ? "send" : "stop");
+  sendBtn.classList.toggle("stop", !!chat.running && !asking);
   sendBtn.disabled = !chat.running && !input.value.trim();
 }
 
@@ -221,10 +226,19 @@ function stop() {
 
 const MAX_QUESTION = 4000;
 
+// A question can be asked while the last answer is only being double-checked: the check stops, the answer stays.
+async function settleDraft() {
+  if (!chat.running || !chat.draft) return;
+  const done = chat.finished;
+  chat.running.abort();
+  await done;
+}
+
 async function submit() {
   const text = input.value.trim();
-  if (!text || chat.running) return;
+  if (!text || (chat.running && !chat.draft)) return;
   if (!canAsk(text)) return;
+  await settleDraft();
   input.value = "";
   autosize();
   await ask(text);
@@ -263,6 +277,9 @@ async function ask(text) {
   scrollToEnd();
 
   const ctrl = new AbortController();
+  let finish;
+  chat.finished = new Promise((r) => { finish = r; });
+  chat.draft = null;
   setRunning(ctrl);
   chat.pending = pending;
   chat.runConv = chat.id;
@@ -291,10 +308,20 @@ async function ask(text) {
           if (here()) scrollToEnd();
         } else if (ev.type === "progress") {
           pending.progress(ev);
+        } else if (ev.type === "draft") {
+          if (here()) {
+            const node = renderAssistant(ev.message);
+            if (chat.draft && chat.draft.isConnected) chat.draft.replaceWith(node);
+            else { inner.insertBefore(node, pending.node.isConnected ? pending.node : null); node.scrollIntoView({ block: "nearest" }); }
+            chat.draft = node;
+          } else chat.draft = chat.draft || el("i");
+          pending.checking();
+          autosize();
         } else if (ev.type === "message") {
           got = true;
           pending.done();
-          if (here()) { append(ev.message); scrollToEnd(); runActions(ev.message); }
+          if (here() && chat.draft && chat.draft.isConnected) { chat.draft.replaceWith(renderAssistant(ev.message)); runActions(ev.message); }
+          else if (here()) { append(ev.message); scrollToEnd(); runActions(ev.message); }
           else toast("An answer is ready in another conversation.");
           const sr = $("#sr-status");
           if (sr) sr.textContent = ev.message.kind === "result" ? `Answer ready: ${ev.message.content}` : ev.message.content;
@@ -309,7 +336,10 @@ async function ask(text) {
       if (!input.value.trim()) { input.value = text; autosize(); }
     }
     const stopped = e.name === "AbortError";
-    if (here() || (!saved && view === chat.view)) {
+    if (chat.draft) {
+      const note = chat.draft.querySelector && chat.draft.querySelector(".verify");
+      if (note) { note.className = "verify muted"; note.textContent = "The extra check was stopped, so this answer was checked once."; }
+    } else if (here() || (!saved && view === chat.view)) {
       inner.append(renderAssistant({ id: "", role: "assistant", kind: "error", content: stopped ? "Stopped." : e.message, data: { stopped } }));
       scrollToEnd();
     } else if (!stopped) {
@@ -319,7 +349,9 @@ async function ask(text) {
     pending.done();
     chat.pending = null;
     chat.runConv = null;
+    chat.draft = null;
     setRunning(null);
+    finish();
     refreshList();
     if (view === chat.view) input.focus();
   }
@@ -344,15 +376,16 @@ export function initChat() {
 
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    if (chat.running) stop(); else submit();
+    if (chat.running && !(chat.draft && input.value.trim())) stop(); else submit();
   });
   // A clicked choice (another reading of a question, or an option of a clarifying question) is asked like a typed one,
   // in the same conversation, so the earlier turns stay in context.
   document.addEventListener("ipdr:ask", async (e) => {
     const question = ((e.detail && e.detail.question) || "").trim();
     if (!question) { input.focus(); return; }
-    if (chat.running) { toast("Wait for the current answer to finish."); return; }
+    if (chat.running && !chat.draft) { toast("Wait for the current answer to finish."); return; }
     if (!canAsk(question)) return;
+    await settleDraft();
     await ask(question);
   });
   input.addEventListener("input", autosize);

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from .config import settings
+
 PATH = Path(__file__).with_name("app_concepts.yaml")
 
 
@@ -102,7 +104,7 @@ def describe(c: dict, with_labels: bool = True) -> str:
     return s
 
 
-def prompt_block() -> str:
+def prompt_block(short: bool = False) -> str:
     lines = [
         "app_concepts:  # What kind of app each app_label is. Use these for any question about a KIND of app,",
         "               # service or content. Words people use for each concept are in brackets.",
@@ -111,9 +113,10 @@ def prompt_block() -> str:
         words = ", ".join(c["synonyms"][:12])
         lines.append(f"  - {c['key']} [{words}]: {c['description']}")
         if c["includes"]:
-            lines.append(f"      app_label IN the labels of {', '.join(c['includes'])} together")
+            lines.append(f"      {'KIND(' + repr(c['key']) + ') = ' if short else ''}app_label IN the labels of "
+                         f"{', '.join(c['includes'])} together")
             continue
-        lines.append(f"      app_label IN {sql_list(c['key'])}")
+        lines.append(f"      {'KIND(' + repr(c['key']) + ') = ' if short else ''}app_label IN {sql_list(c['key'])}")
         if c["hosts"]:
             lines.append(f"      unlabelled sites: match(requested_server, '{c['hosts']}'). When you include them, "
                          f"name them with if(app_label IN {sql_list(c['key'])}, app_label, 'Other "
@@ -127,8 +130,14 @@ LOC_CITY = "splitByString(', ', loc)[-1]"
 
 
 def city_filter(stored: str) -> str:
-    """WHERE condition for one stored city value, e.g. 'Lahore Pakistan'."""
-    return "endsWith(loc, ', " + stored.replace("'", "\\'") + "')"
+    """WHERE condition for one stored city value, e.g. 'Lahore Pakistan'. A Pakistani city matches the last part of the
+    address with or without the country ('..., Lahore Pakistan' or '..., Lahore'): every address ends in "Pakistan"
+    today (checked 2026-12-02 on all 740M), but a source that leaves it out still matches, and the comma before the name
+    keeps 'Rawalakot' out of 'Rawal...' and a road named after a city out of that city."""
+    s = stored.replace("'", "\\'")
+    if not s.endswith(" Pakistan") or s == "Pakistan":
+        return f"endsWith(loc, ', {s}')"
+    return f"(endsWith(loc, ', {s}') OR endsWith(loc, ', {s[:-len(' Pakistan')]}'))"
 
 
 CITIES = ["Karachi", "Lahore", "Islamabad", "Rawalpindi", "Faisalabad", "Multan", "Peshawar", "Quetta", "Gujranwala",
@@ -331,8 +340,9 @@ def _apps_in(t: str) -> tuple:
     return tuple(n for n in app_names() if n in found)
 
 
-def ranking_sql(key: str, start: str, end_exclusive: str, city: str | None = None, timezone: str = "Asia/Karachi",
-                table: str = "wms_dist.ntc_ssl_log") -> str:
+def ranking_sql(key: str, start: str, end_exclusive: str, city: str | None = None, timezone: str = settings.timezone,
+                table: str = "") -> str:
+    table = table or settings.full_table
     c = catalogue()[key]
     name = c["key"].replace("_", " ")
     app = (f"if(app_label IN {sql_list(key)}, app_label, 'Other {name} sites')" if c["hosts"] else "app_label")
@@ -349,8 +359,9 @@ def ranking_sql(key: str, start: str, end_exclusive: str, city: str | None = Non
             f"GROUP BY app\nORDER BY users DESC, connections DESC\nLIMIT 20")
 
 
-def total_sql(key: str, start: str, end_exclusive: str, city: str | None = None, timezone: str = "Asia/Karachi",
-              table: str = "wms_dist.ntc_ssl_log") -> str:
+def total_sql(key: str, start: str, end_exclusive: str, city: str | None = None, timezone: str = settings.timezone,
+              table: str = "") -> str:
+    table = table or settings.full_table
     c = catalogue()[key]
     name = c["key"].replace("_", " ")
     match_ = f"(app_label IN {sql_list(key)}" + (f" OR match(requested_server, '{c['hosts']}'))" if c["hosts"] else ")")
