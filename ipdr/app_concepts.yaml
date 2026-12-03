@@ -92,11 +92,17 @@ gaming:
            DreamLeagueSoccer, MoonActive, Vivox, OculusVR]
 
 vpn_proxy:
-  description: VPNs, proxies and privacy relays (used to hide or tunnel traffic).
-  synonyms: [vpn, vpns, proxy, proxies, tunnel, tunneling, tunnelling, "hide ip", anonymizer, "private relay", "bypass"]
+  description: VPN apps a person installs to tunnel traffic (NordVPN, Hotspot Shield, Cloudflare WARP...). Not the relays
+    built into phones and browsers (privacy_relay); "VPN or proxy" means both.
+  synonyms: [vpn, vpns, "vpn apps", tunnel, tunneling, tunnelling, "bypass", "vpn users"]
   labels: [NordVPN, SurfsharkVPN, ZenmateVPN, PrivateVPN, WindscribeVPN, ProtonVPN, HolaVPN, ExpressVPN, VPNSuperUnlimitedProxy,
-           Cloudflare_Warp, SuperVPN, TurboVPN, TouchVPN, CyberGhost, VyprVPN, VpnMaster, AnchorFree, HotSpot, AlohaMobile,
-           iCloudPrivateRelay, OperaMini_Socks]
+           Cloudflare_Warp, SuperVPN, TurboVPN, TouchVPN, CyberGhost, VyprVPN, VpnMaster, AnchorFree, HotSpot]
+
+privacy_relay:
+  description: Privacy relays and proxies built into phones and browsers - iCloud Private Relay (on by default for iCloud+
+    on iPhones), Opera Mini's compression proxy, Aloha browser's built-in VPN. Not apps installed to tunnel traffic.
+  synonyms: [proxy, proxies, "private relay", "icloud private relay", "hide ip", anonymizer, "privacy relay", "browser vpn"]
+  labels: [iCloudPrivateRelay, OperaMini_Socks, AlohaMobile]
 
 ai_assistants:
   description: AI chatbots and assistants.

@@ -292,7 +292,7 @@ def test_sql_is_started_before_the_reply_ends(conversation_on, monkeypatch):
     assert agent.answer("show the top 5 tiktok users on 1 nov with isp", [], LOCAL, RANGE, lambda t: None).result
 
 
-def test_a_working_result_is_shown_as_a_draft_while_corrections_go_on(ai, database, monkeypatch):
+def test_a_rejected_result_is_never_shown_as_a_draft(ai, database, monkeypatch):
     monkeypatch.setattr(agent, "settings", dataclasses.replace(agent.settings, time_budget=0))
     monkeypatch.setattr(agent, "period_mismatch", lambda q, sql, rng: None)
     flags = iter(["Not accepted yet: wrong."])
@@ -309,8 +309,20 @@ def test_a_working_result_is_shown_as_a_draft_while_corrections_go_on(ai, databa
     monkeypatch.setattr(agent, "settings", dataclasses.replace(agent.settings, time_budget=0.1))
     monkeypatch.setattr(agent, "_answer", later)
     ans = agent.answer("show the top 5 tiktok users on 1 nov with isp", [], LOCAL, RANGE, lambda t: None, preview=drafts.append)
-    assert len(drafts) == 1 and drafts[0].plan["verification"]["status"] == "draft" and drafts[0].result.rows
+    # The first result was sent back by a check: it is not shown while the AI corrects it (2026-12-02: a 100% share was).
+    assert drafts == []
     assert ans.result is not None and (ans.plan.get("verification") or {}).get("status") != "draft"
+
+
+def test_a_result_that_passed_every_check_is_shown_while_the_ai_checks_it_once_more(ai, database, monkeypatch):
+    monkeypatch.setattr(agent, "settings", dataclasses.replace(agent.settings, time_budget=0, review_pass="on"))
+    monkeypatch.setattr(agent, "period_mismatch", lambda q, sql, rng: None)
+    good = FOLLOW_SQL.replace("LAST_ROWS", "IDENTIFIED")
+    ai(good, "confirm_answer")
+    drafts = []
+    ans = agent.answer("show the top 5 tiktok users on 1 nov with isp", [], LOCAL, RANGE, lambda t: None, preview=drafts.append)
+    assert len(drafts) == 1 and drafts[0].plan["verification"]["status"] == "draft" and drafts[0].result.rows
+    assert ans.result is not None
 
 
 def test_lean_only_for_self_hosted():
@@ -516,3 +528,483 @@ def test_nearby_people():
     assert "'923253047295', '03253047295'" in shorthand.expand("SELECT KM_FROM('0325-3047295') FROM records WHERE DAYS('2026-11-09')")
     with pytest.raises(shorthand.ShorthandError):
         shorthand.expand("SELECT KM_FROM('x')")
+
+
+@pytest.mark.parametrize("q, about_one", [
+    ("Which apps did the heaviest WhatsApp user in Lahore use most yesterday, by data?", True),
+    ("what sites did the top tiktok user visit", True),
+    ("at which hours was the biggest netflix user online", True),
+    ("which apps does the first user use", True),
+    ("For the heaviest Tiktok user in Quetta on 1 nov, what were their top apps by data?", True),
+    ("what are the top netflix user's favourite websites", True),
+    ("the heaviest youtube user in multan, which hours was he online", True),
+    ("top 5 tiktok users and their address", False),
+    ("Which 5 cities had the highest average data per user yesterday?", False),
+    ("which apps have the highest data per user", False),
+    ("which isp has the highest number of users", False),
+    ("which city has the top user", True),
+    ("top 10 whatsapp users in lahore", False),
+    ("who is the heaviest whatsapp user in lahore", False),
+    ("which apps do the heaviest users use", False),
+])
+def test_questions_about_the_top_person(q, about_one):
+    assert agent.asks_about_top_person(q) == about_one
+    if about_one:
+        assert not agent.wants_subscriber_list(q)
+
+
+def test_a_list_of_people_is_sent_back_for_a_question_about_one():
+    from ipdr import shorthand
+    q = "Which apps did the heaviest WhatsApp user in Lahore use most yesterday, by data?"
+    wrong = shorthand.expand("SELECT subscriber_id, VOLUME_MB AS v FROM records WHERE DAYS('2026-11-09') AND IDENTIFIED AND "
+                             "IN_CITY('Lahore') AND APP('whatsapp') GROUP BY subscriber_id ORDER BY sum(BYTES) DESC LIMIT 10")
+    right = shorthand.expand("SELECT APP_NAME AS app, VOLUME_MB AS v FROM records WHERE DAYS('2026-11-09') AND subscriber_id = (SELECT "
+                             "subscriber_id FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Lahore') AND IDENTIFIED AND APP('whatsapp') "
+                             "GROUP BY subscriber_id ORDER BY sum(BYTES) DESC LIMIT 1) GROUP BY app ORDER BY sum(BYTES) DESC")
+    assert "ONE person" in agent.top_person_shape(q, wrong) and agent.top_person_shape(q, right) is None
+
+
+def test_a_question_about_the_top_person_must_pick_the_person():
+    from ipdr import shorthand
+    q = "Which apps did the heaviest WhatsApp user in Lahore use most yesterday, by data?"
+    everyone = shorthand.expand("SELECT APP_NAME AS app, VOLUME_GB AS v FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Lahore') "
+                                "AND APP('whatsapp') GROUP BY app ORDER BY sum(BYTES) DESC LIMIT 10")
+    assert "ONE person" in agent.top_person_shape(q, everyone)
+    named = shorthand.expand("SELECT APP_NAME AS app FROM records WHERE DAYS('2026-11-09') AND subscriber_id = '923001234567' GROUP BY app")
+    assert agent.top_person_shape(q, named) is None
+
+
+def test_the_top_person_is_picked_by_the_app_and_shown_with_everything():
+    from ipdr import shorthand, sql_guard
+    q = "What are the top websites of the heaviest Instagram user in Multan yesterday, by connections?"
+    sql = shorthand.expand("SELECT requested_server AS website, count() AS connections FROM records WHERE DAYS('2026-11-09') AND "
+                           "IN_CITY('Multan') AND APP('instagram') AND IDENTIFIED AND subscriber_id = (SELECT subscriber_id FROM records "
+                           "WHERE DAYS('2026-11-09') AND IN_CITY('Multan') AND APP('instagram') AND IDENTIFIED GROUP BY subscriber_id "
+                           "ORDER BY sum(BYTES) DESC LIMIT 1) GROUP BY website ORDER BY connections DESC LIMIT 10")
+    new = agent.fix_top_person_outer(q, sql)
+    outer, inner = new.split("subscriber_id = (", 1)
+    assert "Instagram" not in outer and "Instagram" in inner
+    sql_guard.check(new)
+    assert agent.fix_top_person_outer("their instagram websites, of the heaviest instagram user", sql) is None
+    sites = agent.fix_site_ranking(new)
+    assert "requested_server != ''" in sites and agent.fix_site_ranking(sites) is None
+    sql_guard.check(sites)
+
+
+def test_a_share_inside_its_own_filter_is_sent_back():
+    from ipdr import shorthand
+    hundred = shorthand.expand("SELECT subscriber_id, round(100 * sumIf(BYTES, APP('youtube')) / sum(BYTES), 2) AS pct FROM records "
+                               "WHERE DAYS('2026-11-09') AND IN_CITY('Lahore') AND IDENTIFIED AND APP('youtube') GROUP BY subscriber_id "
+                               "ORDER BY sumIf(BYTES, APP('youtube')) DESC LIMIT 3")
+    assert "100%" in agent.share_inside_its_filter(hundred)
+    right = shorthand.expand("SELECT subscriber_id, round(100 * sumIf(BYTES, APP('youtube')) / sum(BYTES), 2) AS pct FROM records "
+                             "WHERE DAYS('2026-11-09') AND IN_CITY('Lahore') AND subscriber_id IN (SELECT subscriber_id FROM records WHERE "
+                             "DAYS('2026-11-09') AND IN_CITY('Lahore') AND IDENTIFIED AND APP('youtube') GROUP BY subscriber_id ORDER BY "
+                             "sum(BYTES) DESC LIMIT 3) GROUP BY subscriber_id")
+    assert agent.share_inside_its_filter(right) is None
+
+
+def test_connections_named_as_people_are_counted_as_people():
+    from ipdr import shorthand, sql_guard
+    q = "How many people used a VPN on 5 november, and what share of all users is that?"
+    sql = shorthand.expand("SELECT countIf(KIND('vpn_proxy')) AS vpn_users, round(100 * countIf(KIND('vpn_proxy')) / USERS, 2) AS share_pct "
+                           "FROM records WHERE DAYS('2026-11-05')")
+    new = agent.fix_people_counted_as_rows(q, sql)
+    assert "countIf" not in new and new.count("uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0 AND (app_label IN") == 2
+    sql_guard.check(new)
+    conns = shorthand.expand("SELECT countIf(KIND('vpn_proxy')) AS vpn_connections FROM records WHERE DAYS('2026-11-05')")
+    assert agent.fix_people_counted_as_rows(q, conns) is None
+    assert agent.fix_people_counted_as_rows("how many vpn connections were there", sql) is None
+
+
+def test_cities_by_average_need_enough_people_even_with_the_ais_own_having():
+    from ipdr import shorthand, sql_guard
+    q = "Which 3 cities had the highest average data per user on 5 november?"
+    sql = shorthand.expand("SELECT CITY AS city, round(sumIf(BYTES, IDENTIFIED) / USERS / 1e6, 2) AS avg_mb_per_user FROM records "
+                           "WHERE DAYS('2026-11-05') AND endsWith(loc, ' Pakistan') GROUP BY city HAVING city NOT IN ('Pakistan') "
+                           "ORDER BY (sum(BYTES) / USERS / 1e6) DESC LIMIT 3")
+    new = agent.fix_city_ranking(q, sql)
+    assert "HAVING city NOT IN ('Pakistan') AND uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) >= 100" in new
+    assert agent.fix_city_ranking(q, new) is None
+    sql_guard.check(new)
+
+
+def test_a_share_of_all_data_yesterday():
+    q = "What share of all data in Karachi yesterday was used by Jazz users?"
+    assert agent.question_period(q, RANGE)[1].isoformat() == "2026-11-09"
+    one = QueryResult([{"name": "share_pct", "type": "Float64"}], [[12.33]], 0.1, 1, 1)
+    assert agent.ranking_as_total(q, one) is None
+    assert agent.ranking_as_total("which app is used the most by jazz users", one) is not None
+    assert agent.question_period("total traffic in all data", RANGE)[0] != "no period"
+
+
+# ---- unseen-question test 2026-12-02: checks that were too eager, and new ones -----------------------------------------
+
+@pytest.mark.parametrize("q, people", [
+    ("Count of connections from TELENOR subscribers in Abbottabad on 6th november", False),
+    ("how many connections did stormfiber users make in Gujranwala", False),
+    ("hyderabad users of instagram who never used imo on 6th november, how many?", True),
+    ("how many people used tiktok yesterday", True),
+])
+def test_people_or_connections(q, people):
+    assert agent.asks_people_count(q) == people
+
+
+def test_checks_that_overrode_right_answers():
+    one = QueryResult([{"name": "users", "type": "UInt64"}], [[412]], 0.1, 1, 1)
+    many = QueryResult([{"name": "app", "type": "String"}, {"name": "users", "type": "UInt64"}], [["TikTok", 412], ["Facebook", 412]], 0.1, 1, 1)
+    assert agent.total_as_list("Give me the 10 biggest apps by number of users in Abbottabad yesterday", many) is None
+    assert not agent.wants_subscriber_list("share of sialkot users who used twitter last week")
+    assert agent.question_period("How much of all data used in Sukkur on 6th november went to Snapchat (percent)?", RANGE) is None
+    from ipdr import shorthand
+    users = shorthand.expand("SELECT USERS AS users FROM records WHERE DAYS('2026-11-06') AND ISP('telenor')")
+    assert "CONNECTIONS" in agent.connections_answered_as_people("Count of connections from TELENOR subscribers in Abbottabad", users)
+
+
+def test_new_checks():
+    from ipdr import shorthand
+    q = "average data per twitter user in Quetta last week in MB"
+    everyone = shorthand.expand("SELECT round(sumIf(BYTES, APP('twitter')) / USERS / 1e6, 2) AS mb FROM records WHERE DAYS('2026-11-03', '2026-11-09') AND IN_CITY('Quetta')")
+    assert "per twitter user" in agent.per_app_user_denominator(q, everyone)
+    own = shorthand.expand("SELECT round(sumIf(BYTES, IDENTIFIED) / USERS / 1e6, 2) AS mb FROM records WHERE DAYS('2026-11-03', '2026-11-09') AND IN_CITY('Quetta') AND APP('twitter')")
+    assert agent.per_app_user_denominator(q, own) is None
+    overlap = shorthand.expand("SELECT (sumIf(BYTES, DAYS('2026-11-03', '2026-11-09')) - sumIf(BYTES, DAYS('2026-11-02', '2026-11-08'))) AS x FROM records WHERE DAYS('2026-11-02', '2026-11-09')")
+    assert "overlap" in agent.two_periods_overlap(overlap)
+    good = shorthand.expand("SELECT (sumIf(BYTES, DAYS('2026-11-03', '2026-11-09')) - sumIf(BYTES, DAYS('2026-10-27', '2026-11-02'))) AS x FROM records WHERE DAYS('2026-10-27', '2026-11-09')")
+    assert agent.two_periods_overlap(good) is None
+    rows = shorthand.expand("SELECT round(100 * sumIf(IDENTIFIED, APP('chatgpt')) / sum(IDENTIFIED), 2) AS pct FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Sialkot')")
+    assert "PEOPLE" in agent.people_share_as_rows("Out of all subscribers in Sialkot on 9 november, what % used Chatgpt?", rows)
+    assert shorthand.expand("AREA") == "trim(splitByString(', ', loc)[3])" and shorthand.compress("trim(splitByString(', ', loc)[3])") == "AREA"
+
+
+def test_app_groups_around_a_subquery():
+    from ipdr import shorthand, sql_guard
+    sql = shorthand.expand("SELECT app_label AS app, VOLUME_MB AS v FROM records WHERE DAYS('2026-11-03') AND subscriber_id = (SELECT subscriber_id "
+                           "FROM records WHERE DAYS('2026-11-03') AND IDENTIFIED AND APP('imo') GROUP BY subscriber_id ORDER BY sum(BYTES) DESC LIMIT 1) "
+                           "GROUP BY app ORDER BY sum(BYTES) DESC LIMIT 10")
+    new = agent.fix_app_groups(sql, "for the top imo user, what were their top apps by data")
+    assert new and "multiIf(" in new.split("FROM")[0] and "(SELECT subscriber_id" in new
+    sql_guard.check(new)
+
+
+
+def test_one_average_not_one_row_per_person():
+    from ipdr import shorthand, sql_guard
+    q = "average connections per user in Sialkot in the last 3 days"
+    sql = shorthand.expand("SELECT round(count() / USERS, 2) AS avg_connections_per_user FROM records WHERE DAYS('2026-11-07', '2026-11-09') "
+                           "AND IN_CITY('Sialkot') AND IDENTIFIED GROUP BY subscriber_id")
+    new = agent.fix_average_grouped_per_person(q, sql)
+    assert "GROUP BY" not in new
+    sql_guard.check(new)
+    listing = shorthand.expand("SELECT subscriber_id, count() AS c FROM records WHERE DAYS('2026-11-09') GROUP BY subscriber_id")
+    assert agent.fix_average_grouped_per_person(q, listing) is None
+    assert agent.fix_average_grouped_per_person("average connections per user by city", sql) is None
+
+
+
+def test_never_used_b_is_checked_over_all_records():
+    from ipdr import shorthand, sql_guard
+    sql = shorthand.expand("SELECT count() AS users FROM (SELECT subscriber_id FROM records WHERE DAYS('2026-11-03') AND IDENTIFIED "
+                           "AND IN_CITY('Sargodha') AND APP('snapchat') GROUP BY subscriber_id HAVING countIf(APP('imo')) = 0)")
+    new = agent.fix_negation_inside_filter(sql)
+    inner_where = new.split("GROUP BY")[0]
+    assert "SnapChat" not in inner_where and "countIf(app_label IN ('SnapChat'" in new and "= 0" in new
+    sql_guard.check(new)
+    assert agent.fix_negation_inside_filter(new) is None
+
+
+def test_the_unit_asked_for_is_shown():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT round(sumIf(BYTES, APP('instagram') AND IDENTIFIED) / USERS, 2) AS avg_mb_per_user FROM records "
+                           "WHERE DAYS('2026-10-28') AND IN_CITY('Multan')")
+    new = agent.fix_named_unit("average data per instagram user in Multan on 28 october in MB", sql)
+    assert "/ 1e6, 2) AS avg_mb_per_user" in new and agent.fix_named_unit("average data per user in MB", new) is None
+
+
+def test_background_stays_in_category_rankings():
+    from ipdr import shorthand
+    sql = agent.expand_macros(shorthand.expand("SELECT app_category AS category, VOLUME_GB AS v FROM records WHERE DAYS('2026-11-09') AND "
+                              "IN_CITY('Sialkot') AND app_label NOT IN BACKGROUND_LABELS GROUP BY category ORDER BY sum(BYTES) DESC LIMIT 5"))
+    assert "NOT IN" not in agent.fix_background_outside_app_ranking("top 5 categories of apps by data in sialkot", sql)
+    apps = agent.expand_macros(shorthand.expand("SELECT APP_NAME AS app, VOLUME_GB AS v FROM records WHERE DAYS('2026-11-09') AND "
+                               "app_label NOT IN BACKGROUND_LABELS GROUP BY app ORDER BY sum(BYTES) DESC LIMIT 5"))
+    assert agent.fix_background_outside_app_ranking("top 5 apps by data", apps) is None
+
+
+def test_per_app_user_divides_by_that_apps_users():
+    from ipdr import shorthand, sql_guard
+    q = "average data per instagram user in Multan on 28 october in MB"
+    sql = shorthand.expand("SELECT round(sumIf(BYTES, APP('instagram') AND IDENTIFIED) / USERS / 1e6, 2) AS avg_mb_per_user FROM records "
+                           "WHERE DAYS('2026-10-28') AND IN_CITY('Multan')")
+    new = agent.fix_per_app_user(q, sql)
+    assert new.split("FROM")[0].count("app_label") == 0 and "AND app_label IN ('Instagram'" in new
+    assert agent.per_app_user_denominator(q, new) is None
+    sql_guard.check(new)
+
+
+def test_a_share_of_people_needs_people_in_the_numerator():
+    from ipdr import shorthand
+    q = "share of sukkur users who used snapchat in the last 3 days"
+    wrong = shorthand.expand("SELECT round(100 * sumIf(1, APP('snapchat')) / USERS, 2) AS share_pct FROM records WHERE DAYS('2026-11-07', '2026-11-09') AND IN_CITY('Sukkur')")
+    assert "PEOPLE" in agent.people_share_as_rows(q, wrong)
+    right = shorthand.expand("SELECT round(100 * USERS_IF(APP('snapchat')) / USERS, 2) AS share_pct FROM records WHERE DAYS('2026-11-07', '2026-11-09') AND IN_CITY('Sukkur')")
+    assert agent.people_share_as_rows(q, right) is None
+
+
+
+def test_count_of_groups_and_upload_share():
+    from ipdr import shorthand, sql_guard
+    sql = shorthand.expand("SELECT COUNT(DISTINCT CITY) AS city_count FROM records WHERE DAYS('2026-10-28') AND APP('spotify') "
+                           "AND endsWith(loc, ' Pakistan') GROUP BY CITY HAVING USERS > 100")
+    new = agent.fix_count_of_groups(sql)
+    assert new.startswith("SELECT count() AS city_count") and "HAVING" in new
+    sql_guard.check(new)
+    q = "upload share of twitter data last week"
+    wrong = shorthand.expand("SELECT round(100 * sumIf(BYTES, APP('twitter')) / sum(BYTES), 2) AS share_pct FROM records WHERE DAYS('2026-11-03', '2026-11-09')")
+    assert "upload" in agent.updown_share_missing(q, wrong)
+    right = shorthand.expand("SELECT round(100 * sum(c2s_byte_num) / sum(BYTES), 2) AS p FROM records WHERE DAYS('2026-11-03', '2026-11-09') AND APP('twitter')")
+    assert agent.updown_share_missing(q, right) is None
+    assert agent.updown_share_missing("what share of data was twitter", wrong) is None
+
+
+def test_compare_keeps_both_places():
+    last = "How many connections were blocked in Quetta for Instagram from 3 Nov to 9 Nov 2026?"
+    got = dialogue.both_places("how does islamabad compare?",
+                               "How many connections were blocked in Islamabad for Instagram from 3 Nov to 9 Nov 2026?", last)
+    assert "in Quetta and Islamabad" in got and got.endswith("each city separately?")
+    same = "How many connections were blocked in Islamabad for Instagram from 3 Nov to 9 Nov 2026?"
+    assert dialogue.both_places("and islamabad?", same, last) == same
+    both = "Blocked connections in Quetta and Islamabad"
+    assert dialogue.both_places("compare it with islamabad", both, last) == both + ", each city separately"
+    shown = "Blocked connections in Quetta and Islamabad, each city separately"
+    assert dialogue.both_places("compare it with islamabad", shown, last) == shown
+
+
+def test_clock_window_ends_before_the_last_hour():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT count() FROM records WHERE DAYS('2026-11-05') AND HOUR BETWEEN 20 AND 23")
+    new = agent.fix_hour_window_end("top ports on 5 November from 20 to 23 o'clock", sql)
+    assert ">= 20 AND" in new and "< 23" in new and "BETWEEN" not in new
+    assert ">= 12" in agent.fix_hour_window_end("between 12:00 and 16:00", sql.replace("20 AND 23", "12 AND 16"))
+    assert agent.fix_hour_window_end("hours 20 to 23", sql) is None
+
+
+def test_invented_city_on_first_question_is_caught():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT subscriber_id FROM records WHERE DAYS('2026-10-20') AND IN_CITY('Lahore') AND APP('tiktok')")
+    assert agent.unasked_place("top 5 subscribers for tiktok on 20 october by upload", sql, [])
+    assert agent.unasked_place("top 5 tiktok subscribers in lahore on 20 october", sql, []) is None
+
+
+def test_a_message_without_dates_keeps_the_last_dates():
+    turns = [{"role": "user", "content": "x"},
+             {"role": "assistant", "kind": "result", "content": "",
+              "data": {"sql": "SELECT 1 FROM t WHERE start_time >= toDateTime('2026-10-20 00:00:00', 'Asia/Karachi') "
+                              "AND start_time < toDateTime('2026-10-21 00:00:00', 'Asia/Karachi')", "understood": "x"}}]
+    dr = {"first_day": "2026-10-15", "last_day": "2026-11-09"}
+    got = dialogue.carried_period("Top 3 TikTok users in Rawalpindi from 3 to 9 November 2026", turns, dr, "make it top 3")
+    assert "November" not in got and "20 Oct" in got
+    kept = "Top 3 TikTok users in Rawalpindi from 3 to 9 November 2026"
+    assert dialogue.carried_period(kept, turns, dr, "go back to my first question") == kept
+    assert dialogue.carried_period(kept, turns, dr, "last week instead") == kept
+
+
+def test_pinned_people_measure_only_the_app_asked():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT subscriber_id, VOLUME_MB AS volume_mb FROM records WHERE DAYS('2026-10-20') AND IDENTIFIED "
+                           "AND (APP('tiktok') OR APP('whatsapp')) AND subscriber_id IN ('923646872781', 'fiber10126658') "
+                           "GROUP BY subscriber_id ORDER BY sum(BYTES) DESC LIMIT 5")
+    new = agent.fix_pinned_people_app("Which of the top 5 TikTok subscribers used WhatsApp the most by data volume?",
+                                      "which of them used whatsapp the most by data volume", sql)
+    assert "WhatsAPP" in new and "TikTok" not in new
+    new2 = agent.fix_pinned_people_app("Which of the top 5 TikTok subscribers used Netflix the most?", "", sql.replace(
+        "'WhatsAPP', 'WhatsAPP_Web', 'WhatsApp_Login', 'WhatsApp_VoIP'", "'WhatsAPP', 'WhatsAPP_Web', 'WhatsApp_Login', 'WhatsApp_VoIP'"))
+    assert new2 is None or "TikTok" not in new2
+    assert agent.fix_pinned_people_app("x", "y", sql.replace("AND subscriber_id IN ('923646872781', 'fiber10126658') ", "")) is None
+
+
+def test_and_app_means_instead():
+    c = "What is the data volume per hour of the day in Multan for Facebook and WhatsApp from 3 Nov to 9 Nov 2026?"
+    got = dialogue.one_app("and whatsapp?", c)
+    assert "Facebook" not in got and "WhatsApp" in got
+    assert dialogue.one_app("compare with whatsapp", c) == c
+    assert dialogue.one_app("and imo?", "Users of Facebook in Lahore") == "Users of Facebook in Lahore"
+
+
+def test_ranked_by_download_shows_download():
+    from ipdr import shorthand
+    sql = agent.expand_macros(shorthand.expand(
+        "SELECT APP_NAME AS app, VOLUME_GB AS volume_gb FROM records WHERE DAYS('2026-11-01') AND app_label NOT IN "
+        "BACKGROUND_LABELS GROUP BY app ORDER BY sum(s2c_byte_num) DESC LIMIT 10"))
+    new = agent.fix_show_sort_direction(sql)
+    assert "AS download_gb" in new and agent.fix_show_sort_direction(new) is None
+
+
+def test_empty_filter_of_an_old_ranking_is_dropped():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT AREA AS area, count() AS c FROM records WHERE client_asn != '' AND DAYS('2026-11-01') "
+                           "AND block_type > 0 AND IN_CITY('Quetta') GROUP BY area ORDER BY c DESC LIMIT 10")
+    new = agent.fix_stale_empty_filter(sql)
+    assert "client_asn" not in new and "WHERE start_time" in new
+    isp = shorthand.expand("SELECT ISP_NAME AS isp, count() AS c FROM records WHERE client_asn != '' AND DAYS('2026-11-01') GROUP BY isp")
+    assert agent.fix_stale_empty_filter(isp) is None
+
+
+def test_per_day_on_one_day_is_not_a_ranking():
+    from ipdr.db import QueryResult
+    r = QueryResult(columns=[{"name": "day", "type": "Date"}, {"name": "volume_gb", "type": "Float64"}],
+                    rows=[["2026-10-20", 61.5]], elapsed_s=0.1, rows_read=1, bytes_read=1)
+    assert agent.ranking_as_total("Data volume per day in Karachi for Facebook on 20 October 2026", r) is None
+    one = QueryResult(columns=[{"name": "volume_gb", "type": "Float64"}], rows=[[61.5]], elapsed_s=0.1, rows_read=1, bytes_read=1)
+    assert agent.ranking_as_total("which app is used most in karachi", one)
+
+
+def test_per_day_replaces_per_hour():
+    c = "Number of connections per hour of the day in Multan for WhatsApp from 7 Nov to 9 Nov 2026, per day"
+    got = dialogue.one_series("per day please", c)
+    assert "hour" not in got and "per day" in got
+    back = dialogue.one_series("per hour of the day please", "Upload per day for YouTube, broken down per hour of the day")
+    assert "per day" not in back and "per hour" in back
+    assert dialogue.one_series("and lahore?", c) == c
+
+
+def test_follow_up_keeps_what_it_does_not_change():
+    last = "How many connections were there in Karachi for Netflix on 1 Nov 2026, only on PTCL?"
+    got = dialogue.kept_filters("now for all of pakistan", "How many connections were there in all of Pakistan for Netflix on 1 Nov 2026?", last)
+    assert "PTCL" in got
+    last = "How many connections were there on 5 November 2026 from 0 to 6 o'clock?"
+    got = dialogue.kept_filters("break it down per hour of the day", "Connections on 5 November 2026, per hour of the day", last)
+    assert "from 0 to 6 o'clock" in got
+    dates = "Top apps from 3 to 9 November 2026"
+    assert dialogue.kept_filters("and lahore?", "Top apps in Lahore from 3 to 9 November 2026", dates) == "Top apps in Lahore from 3 to 9 November 2026"
+    blocked = "Blocked connections for Imo in Kasur on 2 Nov 2026"
+    plain = "Number of connections (all) for Imo in Kasur on 2 Nov 2026"
+    assert dialogue.kept_filters("now the number of connections", plain, blocked) == plain
+    assert "blocked" in dialogue.kept_filters("now in lahore", "Connections for Imo in Lahore on 2 Nov 2026", blocked)
+    new_isp = "Top 5 apps on Zong in Lahore"
+    assert dialogue.kept_filters("only on zong", new_isp, "Top 5 apps on Jazz in Lahore") == new_isp
+
+
+def test_first_question_is_the_first_answer():
+    turns = [{"role": "user", "content": "a"},
+             {"role": "assistant", "kind": "result", "content": "", "data": {"understood": "Users in Peshawar for Instagram on 1 Nov"}},
+             {"role": "user", "content": "b"},
+             {"role": "assistant", "kind": "result", "content": "", "data": {"understood": "Users in Karachi"}}]
+    assert dialogue.first_question(turns) == "Users in Peshawar for Instagram on 1 Nov"
+    assert dialogue._FIRST.search("go back to my first question, but on 5 november")
+
+
+def test_only_the_breakdown_asked_for():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT DAY AS day, HOUR AS hour_of_day, count() AS c FROM records WHERE DAYS('2026-11-07', '2026-11-09') "
+                           "GROUP BY day, hour_of_day ORDER BY day, hour_of_day")
+    new = agent.fix_extra_series("Connections per hour of the day in the last 3 days", sql)
+    assert "toDate(" not in new.split("FROM")[0] and "GROUP BY hour_of_day" in new
+    assert "GROUP BY day" in agent.fix_extra_series("Connections per day from 7 to 9 Nov", sql)
+    assert agent.fix_extra_series("peak hour per day from 7 to 9 Nov", sql) is None
+    assert agent.fix_extra_series("connections per hour on the busiest day", sql) is None
+
+
+def test_compare_shows_each_city_not_their_sum():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT sum(blocked_connections) AS total FROM ( SELECT CITY AS city, count() AS blocked_connections FROM "
+                           "records WHERE DAYS('2026-11-09') AND (IN_CITY('Quetta') OR IN_CITY('Faisalabad')) AND block_type > 0 GROUP BY city )")
+    new = agent.fix_sum_over_groups("Blocked connections in Quetta and Faisalabad on 9 November, each city separately", sql)
+    assert new.startswith("SELECT") and "sum(blocked" not in new and "GROUP BY city" in new
+    assert agent.fix_sum_over_groups("total blocked connections in Quetta and Faisalabad together", sql) is None
+
+
+def test_order_follows_the_measure_after_by():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT AREA AS area, count() AS connections, UPLOAD_KB AS up FROM records WHERE DAYS('2026-11-02') "
+                           "GROUP BY area ORDER BY sum(c2s_byte_num) DESC LIMIT 10") if "UPLOAD_KB" in shorthand.GUIDE else shorthand.expand(
+        "SELECT AREA AS area, count() AS connections, round(sum(c2s_byte_num) / 1e3, 2) AS up FROM records WHERE DAYS('2026-11-02') "
+        "GROUP BY area ORDER BY sum(c2s_byte_num) DESC LIMIT 10")
+    new = agent.fix_order_by_named_measure("Top 10 areas by number of connections, with upload volume", sql)
+    assert "ORDER BY count() DESC" in new
+    assert agent.fix_order_by_named_measure("Top 10 areas by upload, with connections", sql) is None
+
+
+def test_server_ports_in_a_city_are_the_people_city():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT server_port, count() AS c FROM records WHERE DAYS('2026-11-07') AND server_location = 'Islamabad Pakistan' GROUP BY server_port")
+    assert agent._server_words_on_client_columns("top 5 server ports in islamabad by data usage", sql)
+
+
+def test_a_new_question_takes_no_old_filters():
+    last = "Data volume per hour of the day for Netflix in the last 3 days, only for Zong users"
+    new = "Top 3 websites in Karachi on 5 November by data usage"
+    assert dialogue.kept_filters("top 3 websites in karachi on 5 november by data usage", new, last) == new
+    assert dialogue._FIRST.search("show the top 5 isps for the first one by connections") is None
+
+
+def test_unasked_server_location_is_dropped():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT server_port AS port, count() AS c FROM records WHERE DAYS('2026-11-03') AND IN_CITY('Hyderabad') "
+                           "AND server_location = 'Hyderabad Pakistan' GROUP BY port")
+    new = agent.fix_unasked_server_location("Top 10 server ports in Hyderabad by connections", sql)
+    assert "server_location" not in new and "Hyderabad Pakistan" in new
+    assert agent.fix_unasked_server_location("connections to servers located in Hyderabad", sql) is None
+    assert agent.fix_unasked_server_location("traffic to foreign servers", sql) is None
+
+
+def test_near_someone_searches_everyone_else():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT subscriber_id, KM_FROM('139053upf') AS km FROM records WHERE DAYS('2026-11-09') AND "
+                           "subscriber_id IN ('139053upf') GROUP BY subscriber_id ORDER BY km LIMIT 5")
+    new = shorthand.compress(agent.fix_near_excludes_the_person("5 users nearest to subscriber 139053upf", sql))
+    assert "subscriber_id NOT IN ('139053upf') AND IDENTIFIED" in new
+    two = shorthand.expand("SELECT subscriber_id, KM_FROM('923008524924') AS km FROM records WHERE DAYS('2026-11-01') AND "
+                           "subscriber_id IN ('923008524924', '03008524924') GROUP BY subscriber_id")
+    assert "NOT IN ('923008524924', '03008524924')" in agent.fix_near_excludes_the_person("users near the first one", two)
+
+
+def test_hours_of_activity_all_apps_together():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT toStartOfHour(LOCAL_TIME) AS hour, APP_NAME AS app, count() AS c FROM records WHERE "
+                           "DAYS('2026-11-02') AND subscriber_id = 'LVXC97183820' GROUP BY hour, app ORDER BY hour")
+    new = shorthand.compress(agent.fix_hours_of_activity("at which hours was he active, all apps, connections per hour", sql))
+    assert new.startswith("SELECT HOUR AS hour, count()") and "GROUP BY hour ORDER" in new
+
+
+def test_the_third_one_is_a_follow_up():
+    last = "Top 10 ISPs for YouTube on 1 Nov 2026 by number of connections"
+    got = dialogue.kept_filters("show the top 5 websites for the third one by connections",
+                                "Top 5 websites for CMPak Limited on 1 Nov 2026 by connections", last)
+    assert "youtube" in got.lower()
+
+
+def test_shown_app_names_become_stored_labels():
+    new = agent.fix_family_names_in_filter("SELECT 1 FROM t WHERE app_label IN ('TikTok', 'YouTube', 'WhatsApp') AND x = 1")
+    assert "'Youtube_QUIC_Video'" in new and "'WhatsAPP'" in new and "'YouTube'" not in new
+    assert agent.fix_family_names_in_filter("SELECT 1 FROM t WHERE app_label = 'Facebook'") is None
+
+
+def test_a_total_counts_background_traffic():
+    from ipdr import shorthand
+    sql = agent.expand_macros(shorthand.expand(
+        "SELECT count() AS c FROM records WHERE app_label NOT IN BACKGROUND_LABELS AND DAYS('2026-11-03') AND ISP('Nayatel')"))
+    new = agent.fix_background_outside_app_ranking("overall total number of connections in Rawalpindi on Nayatel", sql)
+    assert new and "NOT IN" not in new
+    assert agent.fix_background_outside_app_ranking("total connections of all apps on Nayatel", sql) is None
+
+
+def test_another_isp_replaces_the_last_one():
+    got = dialogue.one_isp("and for stormfiber?", "Users per hour in all of Pakistan, only for Nayatel and StormFiber users and YouTube?")
+    assert "Nayatel" not in got and "StormFiber" in got
+    assert dialogue.one_isp("compare with zong", "Users on Jazz and Zong") == "Users on Jazz and Zong"
+
+
+def test_rows_only_when_the_message_points_at_them():
+    assert dialogue.ordinal_pick("all in all, top 5 apps of the first one by data volume") == 1
+    assert dialogue.ordinal_pick("go back to my first question") is None
+    for t in ("sort by data", "only the blocked connections", "what is the overall total with these filters"):
+        assert not (dialogue._POINTER.search(t) or dialogue._THEM.search(t))
+    for t in ("also their imsi", "address of this user", "show these users on the map", "which of them used imo"):
+        assert dialogue._POINTER.search(t) or dialogue._THEM.search(t)
+
+
+def test_relative_period_removes_the_old_dates():
+    dr = {"first": "2026-10-11 09:41:00", "last": "2026-11-10 09:40:59", "last_full_day": "2026-11-09"}
+    got = dialogue.own_period("yesterday instead", "Top 10 WhatsApp users in Islamabad from 5 November yesterday by data.", dr)
+    assert "5 November" not in got and "9 Nov" in got

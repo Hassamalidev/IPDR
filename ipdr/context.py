@@ -172,6 +172,8 @@ def periods(data_range: dict) -> dict:
         "day_before": ("the day before that (day before yesterday)", d - one, d - one),
         "3d": ("last 3 days", d - 2 * one, d),
         "7d": ("last week / last 7 days", d - 6 * one, d),
+        "7d_before": ("the week before last week / the previous 7 days before those (for 'last week vs the week before')",
+                      d - 13 * one, d - 7 * one),
         "this_week": ("this week (Monday to last full day)", week_start, d),
         "prev_week": ("previous calendar week (Mon-Sun)", week_start - 7 * one, week_start - one),
         "10d": ("last 10 days", d - 9 * one, d),

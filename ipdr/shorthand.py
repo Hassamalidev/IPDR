@@ -40,6 +40,8 @@ def _words() -> dict[str, str]:
         "UPLOAD_GB": "round(sum(c2s_byte_num) / 1e9, 2)", "UPLOAD_MB": "round(sum(c2s_byte_num) / 1e6, 2)",
         "DOWNLOAD_GB": "round(sum(s2c_byte_num) / 1e9, 2)", "DOWNLOAD_MB": "round(sum(s2c_byte_num) / 1e6, 2)",
         "CITY": concepts.LOC_CITY,
+        "AREA": "trim(splitByString(', ', loc)[3])",
+        "ROAD": "trim(splitByString(', ', loc)[2])",
         "DAY": f"toDate(toDateTime(start_time, '{tz}'))",
         "HOUR": f"toHour(toDateTime(start_time, '{tz}'))",
         "LOCAL_TIME": f"toDateTime(start_time, '{tz}')",
@@ -61,12 +63,17 @@ DAYS('...', '...')). Part of a day - DAYS('...') AND HOUR BETWEEN 0 AND 4.
   - BYTES: bytes of one record, both directions. VOLUME_GB and VOLUME_MB: total data, rounded (measures). Only \
 uploads - UPLOAD_GB, UPLOAD_MB (bytes: c2s_byte_num); only downloads - DOWNLOAD_GB, DOWNLOAD_MB (bytes: s2c_byte_num). \
 Never a filter such as c2s_byte_num > 0. Sort by sum(BYTES), sum(c2s_byte_num) or sum(s2c_byte_num).
+  - A port number in the question (port 993, port 853) is the whole filter: server_port = 993. Do not add an app or kind of app
+for the service the port is named after.
   - count(): connections. "Sessions", "hits", "visits", "times" mean this too.
-  - "APP('tiktok')": condition, every label of that app. "KIND('social_media')": condition, every label of that kind of \
+  - "APP('tiktok')": condition, every label of that app. "APP('whatsapp calls')": only that app's call label (calls, \
+voice, video calls). "KIND('social_media')": condition, every label of that kind of \
 app (the keys of app_concepts). APP_NAME: the app as one name per app, for SELECT and GROUP BY.
   - "ISP('ptcl')": condition, every stored name of that provider. ISP_NAME: the provider as one name per brand, for SELECT \
 and GROUP BY (with client_asn != '').
   - "IN_CITY('Lahore')": condition, one city. CITY: the city, for SELECT and GROUP BY (with loc != '').
+  - AREA: the area / neighbourhood / sector of the address (Model Town, Block B, Phase 1); ROAD: the street or road. For \
+"areas of Lahore": GROUP BY AREA with IN_CITY('Lahore') and loc != ''. Never group by the whole address for areas.
   - DAY, HOUR (0-23), LOCAL_TIME: the record's date, hour and time in Pakistan time.
   - LIST_OF(loc): all different values of a column for one group, as text (addresses, ISPs, IMSIs of a person).
   - "KM_FROM('923001234567')": the distance in km between each person's address and that person's (a measure, with GROUP BY \
@@ -94,6 +101,26 @@ subscriber_id). For near, nearest, nearby, around, close to, neighbours of a per
   Example - how many people were active on every day of a week:
     SELECT count() AS users FROM (SELECT subscriber_id FROM records WHERE DAYS('2026-11-03', '2026-11-09') AND IDENTIFIED
     GROUP BY subscriber_id HAVING uniqExact(DAY) = 7)
+  Example - top 5 TikTok users in Quetta and how much of each one's own data was TikTok (pick by TikTok, share of all):
+    SELECT subscriber_id, round(sumIf(BYTES, APP('tiktok')) / 1e6, 2) AS tiktok_mb, round(100 * sumIf(BYTES, APP('tiktok')) / sum(BYTES), 2) AS tiktok_pct
+    FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Quetta') AND subscriber_id IN (SELECT subscriber_id FROM records
+    WHERE DAYS('2026-11-09') AND IN_CITY('Quetta') AND IDENTIFIED AND APP('tiktok') GROUP BY subscriber_id ORDER BY sum(BYTES) DESC LIMIT 5)
+    GROUP BY subscriber_id ORDER BY tiktok_mb DESC
+  Example - how many people in Sukkur used more data than the average person there (same unit on both sides):
+    SELECT count() AS users FROM (SELECT subscriber_id FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Sukkur') AND IDENTIFIED
+    GROUP BY subscriber_id HAVING sum(BYTES) > (SELECT avg(b) FROM (SELECT sum(BYTES) AS b FROM records WHERE DAYS('2026-11-09')
+    AND IN_CITY('Sukkur') AND IDENTIFIED GROUP BY subscriber_id)))
+  Example - which sites did the heaviest Snapchat user in Sukkur visit most (the subquery only picks the person):
+    SELECT requested_server AS website, VOLUME_MB AS volume_mb, count() AS connections FROM records WHERE DAYS('2026-11-09')
+    AND requested_server != '' AND subscriber_id = (SELECT subscriber_id FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Sukkur')
+    AND IDENTIFIED AND APP('snapchat') GROUP BY subscriber_id ORDER BY sum(BYTES) DESC LIMIT 1)
+    GROUP BY website ORDER BY sum(BYTES) DESC LIMIT 10
+  Example - upload share of Instagram data in Swat (what part of Instagram's own traffic was upload):
+    SELECT round(100 * sum(c2s_byte_num) / sum(BYTES), 2) AS upload_share_pct FROM records WHERE DAYS('2026-11-09') AND IN_CITY('Swat')
+    AND APP('instagram')
+  Example - in how many cities did Snapchat have more than 300 users (count the groups that pass):
+    SELECT count() AS cities FROM (SELECT CITY AS city FROM records WHERE DAYS('2026-11-09') AND APP('snapchat') AND loc != ''
+    AND endsWith(loc, ' Pakistan') GROUP BY city HAVING USERS > 300)
   Example - average data per user of each ISP (identified traffic by identified people):
     SELECT ISP_NAME AS isp, round(sumIf(BYTES, IDENTIFIED) / USERS / 1e6, 2) AS avg_mb_per_user FROM records
     WHERE DAYS('2026-11-09') AND client_asn != '' GROUP BY isp ORDER BY avg_mb_per_user DESC LIMIT 20
@@ -272,6 +299,10 @@ def _call(name: str, args: list[str], days: str = "") -> str:
         else:
             first, second = (kinds, apps) if name == "KIND" else (apps, kinds)
             found = first.get(key) or second.get(key)
+            calls = re.fullmatch(r"(.+?)(calls?|voip|voice|calling|videocalls?)", key)
+            if found is None and calls:  # APP('whatsapp calls'): only the call label of that app
+                whole = first.get(calls.group(1)) or second.get(calls.group(1)) or []
+                found = [lab for lab in whole if "voip" in lab.lower()] or None
             if found is None:
                 from . import catalog
                 stored = [v for v, _ in (catalog.load().get("app_label") or [])]
@@ -296,9 +327,24 @@ def _next_word(tokens: list[str], i: int) -> str:
     return tokens[i].upper() if i < len(tokens) else ""
 
 
+_DAYS_OR = re.compile(r"\(?\s*DAYS\(([^()]*)\)(?:\s+OR\s+DAYS\(([^()]*)\))+\s*\)?", re.I)
+
+
+def _days_or(m) -> str:
+    """'(DAYS(a) OR DAYS(b))' -> one range over both AND the two days: the database is only read in one range, and the
+    guard accepts it (2026-12-02: 'compare 8 Nov and 9 Nov' failed eight times on the OR)."""
+    parts = re.findall(r"DAYS\(([^()]*)\)", m.group(0), re.I)
+    dates = [d for p in parts for d in re.findall(r"\d{4}-\d{2}-\d{2}", p)]
+    if len(dates) < 2:
+        return m.group(0)
+    ors = " OR ".join(f"DAYS({p})" for p in parts)
+    return f"DAYS('{min(dates)}', '{max(dates)}') AND ({ors})"
+
+
 def expand(sql: str, names: dict[str, str] | None = None) -> str:
     """Plain ClickHouse SQL for SQL written with the short names. SQL without any is returned unchanged.
     names: extra short names of this one question (LAST_ROWS: the rows of the last answer)."""
+    sql = _DAYS_OR.sub(_days_or, sql or "")
     tokens = _TOKEN.findall(sql or "")
     words = {**_words(), **(names or {})}
     out: list[str] = []
@@ -404,6 +450,8 @@ def _patterns(_tz_name: str = "") -> list[tuple[re.Pattern, object]]:
                     re.I), r"IN_CITY('\1')"),
         (re.compile(rf"endsWith\({s}loc{s},{s}', ([^']*?) Pakistan'{s}\)", re.I), r"IN_CITY('\1')"),
         (rx("splitByString(', ', loc)[-1]"), "CITY"),
+        (rx("trim(splitByString(', ', loc)[3])"), "AREA"),
+        (rx("trim(splitByString(', ', loc)[2])"), "ROAD"),
         (rx(f"toDate(toDateTime(start_time, '{_tz()}'))"), "DAY"),
         (rx(f"toHour(toDateTime(start_time, '{_tz()}'))"), "HOUR"),
         (rx(f"toDateTime(start_time, '{_tz()}')"), "LOCAL_TIME"),

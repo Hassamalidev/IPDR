@@ -1391,6 +1391,129 @@ def _judge(question: str, first: Answer, second: Answer, cfg: LLMConfig, why: st
     return "", ""
 
 
+_SCALED = re.compile(r"/\s*(1e[369]|1000000000|1000000|1000)\b|round\(", re.I)
+
+
+def scale_mismatch(sql: str) -> str | None:
+    """A raw amount compared with one in another unit: HAVING sum(bytes) > (SELECT round(avg / 1e6, 2) ...) keeps
+    everyone (2026-12-02: 'more than the average person' gave all 24,293 people instead of 6,188)."""
+    s = sql or ""
+    for m in re.finditer(r"(?is)(sum\s*\(\s*\(?\s*c2s_byte_num[^()]*\)?\s*\)|sum\s*\(\s*(?:c2s|s2c)_byte_num\s*\))\s*(>=|<=|>|<)\s*\(\s*SELECT\b", s):
+        start = m.end() - len("SELECT")
+        depth, i = 1, start
+        while i < len(s) and depth:
+            depth += {"(": 1, ")": -1}.get(s[i], 0)
+            i += 1
+        inner = re.split(r"(?i)\bFROM\b", s[start:i], maxsplit=1)[0]
+        if _SCALED.search(inner):
+            return ("Not accepted yet: the condition compares a total in bytes (sum(...)) with a value from a subquery that is "
+                    "divided or rounded into another unit, so nearly everyone passes. Compare like with like: the subquery "
+                    "returns bytes too, e.g. HAVING sum(c2s_byte_num + s2c_byte_num) > (SELECT avg(b) FROM (SELECT "
+                    "sum(c2s_byte_num + s2c_byte_num) AS b FROM ... GROUP BY subscriber_id)). Test, and submit again.")
+    return None
+
+
+def ranked_without_the_app(question: str, sql: str) -> str | None:
+    """'Top 5 TikTok users ... and their TikTok share' ranked by all their data: the TikTok users were never picked."""
+    s = sql or ""
+    if not wants_subscriber_list(question) or not _GROUPS_BY_SUB.search(s):
+        return None
+    names = [n for n in concepts.apps_in(question) if n not in excluded_words(question)]
+    if not names:
+        return None
+    where = re.split(r"(?i)\bGROUP\s+BY\b", re.split(r"(?i)\bWHERE\b", s, maxsplit=1)[-1])[0]
+    if re.search(r"(?i)\bapp_label\s+(IN|=)|subscriber_id\s+IN\s*\(\s*SELECT", where):
+        return None
+    order = (re.split(r"(?i)\bORDER\s+BY\b", s)[-1] if re.search(r"(?i)\bORDER\s+BY\b", s) else "")
+    if re.search(r"(?i)sumIf|countIf|app_label", order):
+        return None
+    return (f"Not accepted yet: the question asks for the top {', '.join(names)} users, but the people are ranked by ALL "
+            f"their traffic, so they are not the top {', '.join(names)} users. Pick them by their {names[0]} data in a "
+            f"subquery, then compute the rest over all their data: WHERE <period and place> AND subscriber_id IN (SELECT "
+            f"subscriber_id FROM ... WHERE <period and place> AND <the app's labels> GROUP BY subscriber_id ORDER BY "
+            f"sum(c2s_byte_num + s2c_byte_num) DESC LIMIT <n>) GROUP BY subscriber_id. Test, and submit again.")
+
+
+def _without_subqueries(text: str) -> str:
+    """The text with every bracketed SELECT left out (what the outer query itself filters on)."""
+    out, i = [], 0
+    while i < len(text):
+        m = re.compile(r"\(\s*SELECT\b", re.I).search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.start()])
+        depth, j = 1, m.start() + 1
+        while j < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+        out.append("(...)")
+        i = j
+    return "".join(out)
+
+
+def share_inside_its_filter(sql: str) -> str | None:
+    """100 * sumIf(x, <the app>) / sum(x) while the WHERE clause keeps only that app: every row is 100% (2026-12-02: the
+    top 3 YouTube users 'and what percent of their data was YouTube', and a second query agreed)."""
+    s = sql or ""
+    at = tune._top_level(s)
+    if not at or "WHERE" not in at:
+        return None
+    end = min([at[c][0] for c in ("GROUP BY", "HAVING", "ORDER BY", "LIMIT") if c in at] or [len(s)])
+    where = _without_subqueries(s[at["WHERE"][1]:end])
+    head = s[at["SELECT"][1]:at["FROM"][0]] if "FROM" in at else ""
+    for m in re.finditer(r"(?is)(?:sum|count)If\(\s*(?:[^,()]|\([^()]*\))*,\s*((?:app_label|client_asn|requested_server)\s+(?:IN\s*\([^()]*\)|=\s*'[^']*'))\s*\)\s*/", head):
+        cond = " ".join(m.group(1).split())
+        if cond in " ".join(where.split()):
+            return ("Not accepted yet: the share divides the part by the whole, but the WHERE clause keeps only the part "
+                    f"({cond[:60]}...), so every row is 100%. Keep the whole in the WHERE clause; when the rows are people "
+                    "picked BY that part (the top users of an app), pick them in a subquery: WHERE <period and place> AND "
+                    "subscriber_id IN (SELECT subscriber_id FROM ... WHERE <period and place> AND <the part> GROUP BY "
+                    "subscriber_id ORDER BY sum(c2s_byte_num + s2c_byte_num) DESC LIMIT <n>). Test, and submit again.")
+    return None
+
+
+def per_app_user_denominator(question: str, sql: str) -> str | None:
+    """'Average data per Twitter user': the people who used Twitter, not everyone (2026-12-02: divided by all users)."""
+    q = (question or "").lower()
+    names = [n for n in concepts.apps_in(q) if re.search(rf"(?<![a-z])per\s+{re.escape(n.lower())}\s+(users?|subscribers?|persons?|"
+                                                         rf"people)|each\s+{re.escape(n.lower())}\s+user", q)]
+    if not names:
+        return None
+    s = sql or ""
+    where = _without_subqueries(re.split(r"(?i)\bGROUP\s+BY\b", re.split(r"(?i)\bWHERE\b", s, maxsplit=1)[-1])[0])
+    if re.search(r"(?i)\bapp_label\s+(IN|=)", where) or re.search(r"(?i)uniqExactIf\([^)]*app_label", s):
+        return None
+    return (f"Not accepted yet: 'per {names[0]} user' means divided by the people who used {names[0]}, but the SQL divides by "
+            f"everyone. Put {names[0]}'s app_label filter in the WHERE clause, so both the data and the people are "
+            f"{names[0]}'s: sumIf(c2s_byte_num + s2c_byte_num, position(subscriber_id, '_') = 0) / "
+            "uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0). Keep the unit the question asks for. Test, and "
+            "submit again.")
+
+
+def two_periods_overlap(sql: str) -> str | None:
+    """'Last week vs the week before' with periods that overlap or differ in length (2026-12-02: 3-9 Nov against 2-8 Nov,
+    and against 27 Oct - 3 Nov, 8 days)."""
+    s = sql or ""
+    spans = []
+    for m in re.finditer(r"(?i)(?:sum|count|uniqExact)If\s*\(", s):
+        body = s[m.end():_call_end(s, m.end() - 1) - 1]
+        dates = re.findall(r"start_time\s*>=\s*toUnixTimestamp\('(\d{4}-\d\d-\d\d)[^)]*\)\s*AND\s*start_time\s*<\s*"
+                           r"toUnixTimestamp\('(\d{4}-\d\d-\d\d)", body)
+        spans += dates
+    spans = sorted(set(spans))
+    if len(spans) != 2:
+        return None
+    from datetime import date
+    (a1, a2), (b1, b2) = [(date.fromisoformat(x), date.fromisoformat(y)) for x, y in spans]
+    if a2 > b1 or (a2 - a1) != (b2 - b1):
+        return (f"Not accepted yet: the two periods compared ({a1} to {a2}, exclusive, and {b1} to {b2}) "
+                + ("overlap" if a2 > b1 else "are not the same length") + ". Compare periods of the same length that do not "
+                "overlap: the week before last week is the 7 days just before last week (see the ready-made periods). "
+                "Test, and submit again.")
+    return None
+
+
 def sql_issues(question: str, sql: str, turns: list[dict] | None = None) -> list[tuple[str, str]]:
     """Every rule the SQL breaks, as (key, short description), from the checks that need no result."""
     out: list[tuple[str, str]] = []
@@ -1403,6 +1526,15 @@ def sql_issues(question: str, sql: str, turns: list[dict] | None = None) -> list
         out.append((fc[0], fc[1]))
     for key, label, fn, args in (
             ("traffic", "Counting all traffic", identified_filter_on_traffic, (question, sql)),
+            ("units", "Comparing amounts in the same unit", scale_mismatch, (sql,)),
+            ("updown", "Measuring the upload or download part", updown_share_missing, (question, sql)),
+            ("people_share", "Counting the share of people", people_share_as_rows, (question, sql)),
+            ("per_app_user", "Dividing by the app's own users", per_app_user_denominator, (question, sql)),
+            ("periods", "Comparing periods of the same length", two_periods_overlap, (sql,)),
+            ("conns", "Counting connections, not people", connections_answered_as_people, (question, sql)),
+            ("share_inside", "Dividing by the whole, not by the part", share_inside_its_filter, (sql,)),
+            ("top_person", "Answering about the one person asked about", top_person_shape, (question, sql)),
+            ("app_users", "Picking the people by the app's own data", ranked_without_the_app, (question, sql)),
             ("negation", "Checking who did not use it, person by person", negation_as_row_filter, (question, sql)),
             ("people", "Counting people, not connections", rows_counted_as_people, (question, sql)),
             ("per_user", "Averaging over identified subscribers", per_user_with_unidentified, (question, sql)),
@@ -1461,7 +1593,29 @@ def _second_opinion(first: Answer, question: str, turns: list[dict], cfg: LLMCon
         choice = "B" if issues_a else "A"
         reason = ("the other query breaks a rule: " + (issues_a or issues_b)[0][1].lower())
     else:
-        choice, reason = _judge(question, first, second, cfg, why)
+        # A third, independently written query: the result two of three give wins. The AI judge picked the wrong one of
+        # two on 2026-12-02 (a share without the app filter; bytes compared with MB) while the right one was at hand.
+        choice, reason = "", ""
+        step("Writing a third query to settle it")
+        first.steps.append("Writing a third query to settle it")
+        try:
+            third = _answer(question, turns, cfg, data_range, lambda text: None, cancel, extra_note=THIRD_ATTEMPT_BRIEF,
+                            talk=talk, turn_limit=EXTRA_ATTEMPT_TURNS)
+        except Cancelled:
+            raise
+        except Exception as e:
+            third = None
+            _debug(question, third_query="failed", error=str(e)[:300])
+        if third is not None and third.result is not None and third.result.rows:
+            with_a = compare.agree(first.result, third.result)[0]
+            with_b = compare.agree(second.result, third.result)[0]
+            _debug(question, third_query="agrees with A" if with_a else "agrees with B" if with_b else "agrees with neither",
+                   third_sql=(third.plan.get("sql") or "")[:2000])
+            if with_a != with_b:
+                choice = "A" if with_a else "B"
+                reason = "a third, independently written query gave the same result"
+        if not choice:
+            choice, reason = _judge(question, first, second, cfg, why)
         from . import warmup
         warmup.warm_later("after judging")  # the judging prompt replaced the cached data guide
     chosen, other = (second, first) if choice == "B" else (first, second)
@@ -1508,10 +1662,31 @@ def code_fixes(question: str, q_scope: str, sql: str, turns: list[dict] | None =
             ("", fix_show_distance), ("", fix_metrics_prefix), ("", lambda s: repair_measures(s)),
             ("Ranking by the measure the question asks for", lambda s: fix_rank_measure(question, s, turns)),
             ("Counting all of Pakistan, not only records with an unknown city", lambda s: fix_country_as_city(q_scope, s)),
-            ("", fix_location_column), ("", fix_city_endings), ("", fix_rounded_order), ("", fix_brand_values), ("", fix_isp_groups),
+            ("", fix_location_column), ("", fix_city_endings),
+            ("Pakistani cities only, with at least 100 people each", lambda s: fix_city_ranking(question, s)), ("", fix_rounded_order), ("", fix_brand_values), ("", fix_isp_groups),
             ("", lambda s: fix_app_groups(s, question)), ("", fix_user_count),
             ("Counting only the direction asked for", lambda s: fix_direction(question, s)),
-            ("", fix_group_by_measure), ("Counting them instead of listing them", fix_count_per_person),
+            ("Everything the person did, not only the app that picked them", lambda s: fix_top_person_outer(question, s)),
+            ("Counting the app's calls only", lambda s: fix_call_labels(question, s)),
+            ("One average over everyone, not one row per person", lambda s: fix_average_grouped_per_person(question, s)),
+            ("Checking each person over all their records", fix_negation_inside_filter),
+            ("Dividing by the app's own users", lambda s: fix_per_app_user(question, s)),
+            ("Showing the unit the question asks for", lambda s: fix_named_unit(question, s)),
+            ("Counting all traffic of each category", lambda s: fix_background_outside_app_ranking(question, s)),
+            ("Counting the groups that qualify", fix_count_of_groups),
+            ("Measuring only the app asked about", lambda s: fix_pinned_people_app(question, typed, s)),
+            ("Showing the measure the rows are sorted by", fix_show_sort_direction),
+            ("", fix_stale_empty_filter),
+            ("Breaking it down only the way the question asks", lambda s: fix_extra_series(question, s)),
+            ("Ranking by the measure the question names", lambda s: fix_order_by_named_measure(question, s)),
+            ("Showing each one separately", lambda s: fix_sum_over_groups(question, s)),
+            ("Places are where the people are", lambda s: fix_unasked_server_location(f"{question} {typed}", s)),
+            ("Searching the people around that person", lambda s: fix_near_excludes_the_person(f"{question} {typed}", s)),
+            ("Counting by hour of the day, all apps together", lambda s: fix_hours_of_activity(question, s)),
+            ("", fix_family_names_in_filter),
+            ("Ending the hour window where the question ends it", lambda s: fix_hour_window_end(f"{question} {typed}", s)),
+            ("", fix_site_ranking), ("", fix_group_by_measure), ("Counting them instead of listing them", fix_count_per_person),
+            ("Counting people, not connections", lambda s: fix_people_counted_as_rows(question, s)),
             ("", lambda s: fix_background_included(s, question)), ("", lambda s: fix_identified_traffic(question, s)),
             ("Counting connections, not packets", lambda s: fix_packets_as_connections(q_scope, s)),
             ("Counting only identified people's records in the per-user average",
@@ -1849,7 +2024,8 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                     # instead of sending it back to the model (about 25-40 s a round).
                     for label, problem, fixer in (
                             ("Showing small amounts in a smaller unit",
-                             lambda r, s: _safe(rounded_to_zero, r), lambda s: _safe(fix_small_unit, s)),
+                             lambda r, s: not _NAMED_UNIT.search(question.lower()) and _safe(rounded_to_zero, r),
+                             lambda s: _safe(fix_small_unit, s)),
                             ("Leaving out background traffic",
                              lambda r, s: _safe(generic_in_ranking, question, s, r),
                              lambda s: _safe(fix_background_excluded, s, question)),
@@ -2001,6 +2177,42 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                         app_ignored_checked = True
                         say("Adding the app the question names")
                         feedback = ignored
+                    elif (one_person := _safe(top_person_shape, question, plan["sql"])) and "top_person" not in field_checked:
+                        field_checked.add("top_person")
+                        say("Answering about the one person asked about")
+                        feedback = one_person
+                    elif (inside := _safe(share_inside_its_filter, plan["sql"])) and "share_inside" not in field_checked:
+                        field_checked.add("share_inside")
+                        say("Dividing by the whole, not by the part")
+                        feedback = inside
+                    elif (rows_share := _safe(people_share_as_rows, question, plan["sql"])) and "people_share" not in field_checked:
+                        field_checked.add("people_share")
+                        say("Counting the share of people")
+                        feedback = rows_share
+                    elif (per_app := _safe(per_app_user_denominator, question, plan["sql"])) and "per_app_user" not in field_checked:
+                        field_checked.add("per_app_user")
+                        say("Dividing by the app's own users")
+                        feedback = per_app
+                    elif (overlap := _safe(two_periods_overlap, plan["sql"])) and "periods" not in field_checked:
+                        field_checked.add("periods")
+                        say("Comparing periods of the same length")
+                        feedback = overlap
+                    elif (conns := _safe(connections_answered_as_people, question, plan["sql"])) and "conns" not in field_checked:
+                        field_checked.add("conns")
+                        say("Counting connections, not people")
+                        feedback = conns
+                    elif (updown := _safe(updown_share_missing, question, plan["sql"])) and "updown" not in field_checked:
+                        field_checked.add("updown")
+                        say("Measuring the upload or download part")
+                        feedback = updown
+                    elif (wrong_unit := _safe(scale_mismatch, plan["sql"])) and "units" not in field_checked:
+                        field_checked.add("units")
+                        say("Comparing amounts in the same unit")
+                        feedback = wrong_unit
+                    elif (app_rank := _safe(ranked_without_the_app, question, plan["sql"])) and "app_users" not in field_checked:
+                        field_checked.add("app_users")
+                        say("Picking the people by the app's own data")
+                        feedback = app_rank
                     elif not average_checked and (avg_missing := _safe(average_missing, question, plan["sql"])):
                         average_checked = True
                         say("Computing the average per user")
@@ -2029,7 +2241,7 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
                         measure_checked = True
                         say("Ranking by the measure the question asks for")
                         feedback = asked
-                    elif not zero_checked and (zeros := _safe(rounded_to_zero, result)):
+                    elif not zero_checked and not _NAMED_UNIT.search(question.lower()) and (zeros := _safe(rounded_to_zero, result)):
                         zero_checked = True
                         say("Showing small amounts in a smaller unit")
                         feedback = zeros
@@ -2107,16 +2319,11 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
             waited = time.monotonic() - started
             _debug(question, turn=turn_no, status=plan.get("status"), feedback=(feedback or "")[:400],
                    sql=(plan.get("sql") or "")[:2000] or None, waited=round(waited, 1))
-            if ran is not None and not extra_note:
-                # A query that runs is not held back while the AI improves it: it is shown as a draft once another
-                # round would pass the time a person should wait, and after three times that it is the answer.
+            if ran is not None and not extra_note and review_turn == turn_no and pending is not None:
+                # Only a result that passed every check is shown early: as a draft while the AI checks it once more.
+                # A result a check rejected is never shown (2026-12-02: a 100% share stayed on screen as a draft).
                 shown = Answer(plan=note_missing(align_period_text(dict(ran[0]), ran[0]["sql"]), question), sql=ran[1],
                                result=ran[2], steps=list(steps), usage=dict(usage), tested=ran[3] in tested_sql)
-                if waited > 3 * settings.time_budget:
-                    shown.plan["verification"] = {"status": "not_checked", "note": "The AI was still correcting this "
-                                                  f"query ({steps[-1].lower() if steps else 'last check'}) when it took too "
-                                                  "long. Check the period and filters before relying on it."}
-                    return shown
                 if preview is not None and not previewed and waited > 0.5 * settings.time_budget:
                     previewed = True
                     preview(_draft(shown, f"{steps[-1]}." if steps else ""))
@@ -2340,7 +2547,14 @@ def labels_not_grouped(question: str, result) -> str | None:
 
 def ranking_as_total(question: str, result) -> str | None:
     q = question.lower()
-    if result is None or len(result.rows) != 1 or concepts.wants_total(q) or not concepts._RANK_INTENT.search(q):
+    # "used by Jazz users" is not a ranking (2026-12-02: a correct share was sent back and replaced by a list of apps)
+    ranked = re.sub(r"(?<![a-z])by\s+(?!(apps?|cit(y|ies)|isps?|operators?|networks?|days?|dates?|hours?|websites?|sites?|"
+                    r"domains?|categor(y|ies)|areas?|countr(y|ies)|servers?|brands?)\b)", " ", q)
+    # "Data volume per day ... on 20 October": one day gives one row (2026-12-02: sent back, answered as top apps).
+    ranked = re.sub(r"(?<![a-z])(per|each|every|by)\s+(the\s+)?(day|date|hour|week|month)s?\b(\s+of\s+the\s+day)?", " ", ranked)
+    if result is None or len(result.rows) != 1 or concepts.wants_total(q) or not concepts._RANK_INTENT.search(ranked):
+        return None
+    if re.search(r"(?<![a-z])(share|percent|percentage|proportion|ratio|fraction|what part|how much of|hissa)(?![a-z])|%", q):
         return None
     if _AVERAGE.search(q) or _TOTAL_WORDS.search(q):
         return None
@@ -2409,9 +2623,74 @@ _HOW_MANY_PEOPLE = re.compile(r"(?<![a-z])(how many|number of|count of|kitne|kit
                               r"(users?|people|persons?|subscribers?|customers?|of them|of these|of those|numbers?|log)(?![a-z])")
 
 
+def _call_end(s: str, open_at: int) -> int:
+    depth, i = 1, open_at + 1
+    while i < len(s) and depth:
+        depth += {"(": 1, ")": -1}.get(s[i], 0)
+        i += 1
+    return i
+
+
+_CONNECTION_WORDS = re.compile(r"(?<![a-z])(connections?|sessions?|records?|hits?|visits?|requests?|flows?|times)(?![a-z])")
+
+
+def asks_people_count(question: str) -> bool:
+    """How many PEOPLE: 'how many users ...', 'Hyderabad users of Instagram who never used IMO, how many?'. Not when the
+    count is of connections ('count of connections from Telenor subscribers')."""
+    q = (question or "").lower()
+    if _CONNECTION_WORDS.search(q):
+        return False
+    return bool(_HOW_MANY_PEOPLE.search(q) or (
+        re.search(r"(?<![a-z])(how many|number of|count of|kitne|kitni)(?![a-z])", q)
+        and re.search(r"(?<![a-z])(users?|people|persons?|subscribers?|customers?)(?![a-z])", q)))
+
+
+def connections_answered_as_people(question: str, sql: str) -> str | None:
+    """The question counts connections ('count of connections from Telenor subscribers'), the SQL counts people."""
+    q = (question or "").lower()
+    if not re.search(r"(?<![a-z])(connections?|sessions?)(?![a-z])", q) or re.search(r"(?<![a-z])(per user|per person|"
+                                                                                  r"average|avg|share|percent)", q):
+        return None
+    head = re.split(r"(?i)\bFROM\b", sql or "", maxsplit=1)[0]
+    if re.search(r"(?i)\bcount\s*\(|countIf\s*\(", head) or not re.search(r"(?i)uniq\w*\(\s*subscriber_id", head):
+        return None
+    return ("Not accepted yet: the question counts CONNECTIONS (records), but the SQL counts people. Use count() AS "
+            "connections (keep every filter: the subscribers' ISP or city filters the records). Test, and submit again.")
+
+
+def fix_people_counted_as_rows(question: str, sql: str) -> str | None:
+    """countIf(<condition>) AS vpn_users counts connections, not people (2026-12-02: 137,226 'VPN users', a 115% share,
+    and the second and third queries did the same). When the question asks how many people and a countIf is named as
+    people, every countIf with that condition becomes the number of identified people with it."""
+    if not asks_people_count(question):
+        return None
+    s = sql or ""
+    named = []
+    for m in re.finditer(r"(?i)\bcountIf\s*\(", s):
+        end = _call_end(s, m.end() - 1)
+        alias = re.match(r"(?is)\s*AS\s+(\w+)", s[end:])
+        if alias and re.search(r"(?i)users?|people|persons?|subscribers?|customers?", alias.group(1)) and not re.search(
+                r"(?i)conn|record|session|hit|request|row", alias.group(1)):
+            named.append(s[m.end():end - 1].strip())
+    if not named:
+        return None
+    out, i = [], 0
+    for m in re.finditer(r"(?i)\bcountIf\s*\(", s):
+        if m.start() < i:
+            continue
+        end = _call_end(s, m.end() - 1)
+        cond = s[m.end():end - 1].strip()
+        if cond in named:
+            out.append(s[i:m.start()] + f"uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0 AND ({cond}))")
+            i = end
+    out.append(s[i:])
+    new = "".join(out)
+    return new if new != s else None
+
+
 def rows_counted_as_people(question: str, sql: str) -> str | None:
     q = (question or "").lower()
-    if not _HOW_MANY_PEOPLE.search(q):
+    if not asks_people_count(question):
         return None
     select = re.split(r"(?i)\bFROM\b", sql or "", maxsplit=1)[0]
     if re.search(r"(?i)uniq\w*\(\s*subscriber_id|count\s*\(\s*DISTINCT", select) or re.search(r"(?i)\bFROM\s*\(", sql or ""):
@@ -2909,6 +3188,44 @@ _HOUR_END = re.compile(r"(?:to|till|until|untill|upto|up to|-|–|se)\s*(\d{1,2}
                        r"(?![\d:])")
 
 
+def _clock_ends(q: str) -> set[int]:
+    """Hours where a clock-time window ends ('to 23 o'clock', 'and 16:00', 'till 5 am'): that hour is not inside."""
+    q = (q or "").lower()
+    ends = set()
+    for m in _HOUR_END.finditer(q):
+        h = int(m.group(1))
+        unit = (m.group(2) or "").replace(".", "")
+        clock = re.match(r"\s*(:00|o'?\s?clock|baje|hrs|h\b)", q[m.end(1):])
+        if not unit and not clock and not re.search(r"(?<![a-z])(am|pm|midnight|night|morning|evening|raat|subah)(?![a-z])", q):
+            continue
+        if h > 24 or (h == 0 and not unit):
+            continue
+        if unit.startswith("p") and h < 12:
+            h += 12
+        if unit.startswith("a") and h == 12:
+            h = 0
+        if h:
+            ends.add(h)
+    for m in re.finditer(r"\band\s+(\d{1,2})(?::00|\s*o'?\s?clock)", q):  # 'between 12:00 and 16:00'
+        if 0 < int(m.group(1)) <= 24:
+            ends.add(int(m.group(1)))
+    return ends
+
+
+def fix_hour_window_end(question: str, sql: str) -> str | None:
+    """'From 20 to 23 o'clock', 'between 12:00 and 16:00': the window ends at the start of the last hour, so
+    toHour(...) BETWEEN 20 AND 23 becomes >= 20 AND < 23 (2026-12-02: 15 % more connections from 23:00-23:59)."""
+    s = sql or ""
+    if "toHour(" not in s:
+        return None
+    new = s
+    for h in _clock_ends(question):
+        new = re.sub(rf"(?is)(toHour\((?:[^()]|\([^()]*\))*\))\s+BETWEEN\s+(\d+)\s+AND\s+{h}(?!\d)",
+                     lambda m: f"{m.group(1)} >= {m.group(2)} AND {m.group(1)} < {h}", new)
+        new = re.sub(rf"(?is)(toHour\((?:[^()]|\([^()]*\))*\))\s*<=\s*{h}(?!\d)", lambda m: f"{m.group(1)} < {h}", new)
+    return new if new != s else None
+
+
 def _hour_window_end(q: str, sql: str) -> str | None:
     if not re.search(r"(?i)toHour\(", sql or ""):
         return None
@@ -2949,9 +3266,11 @@ def _server_words_on_client_columns(q: str, sql: str) -> str | None:
                         f"organisation that owns the server IP). client_asn is the subscriber's own ISP. Filter "
                         f"server_asn ILIKE '%{w}%' (or the exact stored name from find_values on server_asn) instead. "
                         "Test, and submit again.")
+    # "server ports in Islamabad": ports used by the people in Islamabad (2026-12-03: filtered on server_location).
+    qp = re.sub(r"server[\s_-]+(ports?|ips?|names?|address\w*)", r"\1", q)
     for city in concepts.cities_in(q):
         c = city.lower()
-        if re.search(rf"servers?\s+(\w+\s+){{0,2}}(in|at)\s+{re.escape(c)}|hosted\s+in\s+{re.escape(c)}", q):
+        if re.search(rf"servers?\s+(\w+\s+){{0,2}}(in|at)\s+{re.escape(c)}|hosted\s+in\s+{re.escape(c)}", qp):
             continue
         if re.search(rf"(?i)server_location\s*(=|IN\s*\(|LIKE|ILIKE)[^)]*{re.escape(city)}", s) and \
                 not re.search(r"(?i)client_location|(?<![\w.])loc(?![\w])", s):
@@ -3024,9 +3343,17 @@ def _cell_without_area(sql: str) -> str | None:
             "show both columns. Test, and submit again.")
 
 
+# Words that ask for several ranked rows, whatever measure follows ("the 10 biggest apps by number of users").
+_RANKED = re.compile(r"(?<![a-z])(biggest|largest|highest|lowest|heaviest|leading|popular|busiest|quietest|"
+                     r"top\s+\d+|the\s+\d+\s+\w+|\d+\s+(apps?|cities|isps?|websites?|sites?|areas?|users?|people|"
+                     r"categories|servers?|days?|hours?))(?![a-z])")
+
+
 def total_as_list(question: str, result, turns: list[dict] | None = None) -> str | None:
     q = (question or "").lower()
     if result is None or len(result.rows) < 2 or not _TOTAL_WORDS.search(q) or _BREAKDOWN_WORDS.search(q):
+        return None
+    if _RANKED.search(q):
         return None
     if wants_subscriber_list(question):
         return None
@@ -3289,7 +3616,33 @@ def _regroup(sql: str, column: str, expr: str, default_alias: str) -> str | None
     return head + "FROM" + rest
 
 
+def _masked(sql: str):
+    """The SQL with each bracketed SELECT replaced by a marker, and a function that puts them back."""
+    parts, out, i = [], [], 0
+    rx = re.compile(r"\(\s*SELECT\b", re.I)
+    while (m := rx.search(sql, i)):
+        end = _call_end(sql, m.start())
+        out.append(sql[i:m.start()] + f"(__SUBQUERY_{len(parts)}__)")
+        parts.append(sql[m.start() + 1:end - 1])
+        i = end
+    out.append(sql[i:])
+
+    def back(text: str) -> str:
+        for k, p in enumerate(parts):
+            text = text.replace(f"__SUBQUERY_{k}__", p)
+        return text
+    return "".join(out), back
+
+
 def fix_app_groups(sql: str, question: str = "") -> str | None:
+    masked, back = _masked(sql or "")
+    if masked != (sql or ""):
+        grouped = _fix_app_groups(masked, question)
+        return back(grouped) if grouped else None
+    return _fix_app_groups(sql, question)
+
+
+def _fix_app_groups(sql: str, question: str = "") -> str | None:
     q = (question or "").lower()
     if re.search(r"(?<![a-z])(labels?|types?|kinds?|parts?|breakdown of|split of|components?)(?![a-z])", q):
         return None
@@ -3372,8 +3725,7 @@ def follow_up_kept_old_place(question: str, sql: str, turns: list[dict]) -> str 
         if m.get("role") == "user":
             earlier |= set(concepts.cities_in(m.get("content", "")))
     s = sql or ""
-    kept = [c for c in sorted(earlier - new)
-            if f"'{c} Pakistan'" in s or re.search(rf"loc\s+I?LIKE\s+'%{c}%'", s, re.I)]
+    kept = [c for c in sorted(earlier - new) if _filters_city(s, c)]
     if not kept:
         return None
     return (f"Not accepted yet: this follow-up asks the same question for {', '.join(sorted(new))} instead of "
@@ -3383,9 +3735,18 @@ def follow_up_kept_old_place(question: str, sql: str, turns: list[dict]) -> str 
             "same SQL again.")
 
 
+def _filters_city(sql: str, city: str) -> bool:
+    """The SQL filters on this city: 'Lahore Pakistan' in a list, endsWith(loc, ', Lahore Pakistan') or
+    endsWith(loc, ', Lahore'), or loc LIKE '%Lahore%'. (2026-12-02: the endsWith form was missed, so an invented
+    'in Lahore' on a first question went through.)"""
+    c = re.escape(city)
+    return bool(re.search(rf"'(?:,\s*)?{c}(?:\s+Pakistan)?'", sql or "", re.I)
+                or re.search(rf"loc\s+I?LIKE\s+'%{c}%'", sql or "", re.I))
+
+
 def unasked_place(question: str, sql: str, turns: list[dict]) -> str | None:
     s = sql or ""
-    filtered = [c for c in concepts.CITIES if f"'{c} Pakistan'" in s or re.search(rf"loc\s+I?LIKE\s+'%{c}%'", s, re.I)]
+    filtered = [c for c in concepts.CITIES if _filters_city(s, c)]
     if not filtered:
         return None
     said = " ".join([question] + [m.get("content", "") for m in turns or [] if m.get("role") == "user"])
@@ -3498,6 +3859,9 @@ def fix_identified_traffic(question: str, sql: str) -> str | None:
 
 _UNIT_STEPS = [("1e9", "1e6", "gb", "mb"), ("1e6", "1e3", "mb", "kb"), ("3.6e6", "6e4", "hours", "minutes"),
                ("3600000", "60000", "hours", "minutes")]
+
+
+_NAMED_UNIT = re.compile(r"(?<![a-z])(in\s+)?(mb|gb|kb|tb|megabytes?|gigabytes?|kilobytes?|minutes|hours|seconds)(?![a-z])")
 
 
 def fix_small_unit(sql: str) -> str | None:
@@ -3696,6 +4060,89 @@ def fix_show_distance(sql: str) -> str | None:
     return f"{head},\n       {m.group(1)} AS km\n{s[at['FROM'][0]:at['ORDER BY'][1]]}{','.join(keys)}\n{s[end:]}"
 
 
+def fix_average_grouped_per_person(question: str, sql: str) -> str | None:
+    """'Average connections per user in Sialkot' written as count() / users GROUP BY subscriber_id: one row per person,
+    each '1 person' (2026-12-02: 60 rows). The formula already divides by the people: the GROUP BY goes."""
+    q = (question or "").lower()
+    if not _AVERAGE.search(q) or _BREAKDOWN_WORDS.search(re.sub(r"(?<![a-z])per\s+(user|person|subscriber|head)", " ", q)):
+        return None
+    s = sql or ""
+    at = tune._top_level(s)
+    if not at or "GROUP BY" not in at or "SELECT" not in at or "FROM" not in at:
+        return None
+    end = min([at[c][0] for c in ("HAVING", "ORDER BY", "LIMIT") if c in at] or [len(s)])
+    if s[at["GROUP BY"][1]:end].strip().lower() != "subscriber_id":
+        return None
+    head = s[at["SELECT"][1]:at["FROM"][0]]
+    if any(re.fullmatch(r"(?is)\s*subscriber_id(\s+AS\s+\w+)?\s*", item) for item in _split_top(head)) or not re.search(
+            r"(?i)/\s*\(?\s*uniq\w*\(\s*subscriber_id", head):
+        return None
+    return s[:at["GROUP BY"][0]].rstrip() + ("\n" + s[end:].lstrip() if end < len(s) else "")
+
+
+def fix_pinned_people_app(question: str, typed: str, sql: str) -> str | None:
+    """'Which of them used WhatsApp the most' about the top TikTok users: the people are already fixed by
+    subscriber_id IN (...), so only WhatsApp is measured. 2026-12-02: the query kept (APP('tiktok') OR
+    APP('whatsapp')) and ranked them by both apps together."""
+    c = shorthand.compress(sql or "")
+    if not re.search(r"(?i)\bsubscriber_id\s+IN\s*\(\s*'", c):
+        return None
+    m = re.search(r"\(\s*APP\('([^']+)'\)\s+OR\s+APP\('([^']+)'\)\s*\)", c)
+    if not m:
+        return None
+    apps = [m.group(1), m.group(2)]
+    said = [a for a in apps if a.lower() in (typed or "").lower()]
+    if len(said) == 1:
+        keep = said[0]
+    else:
+        q = (question or "").lower()
+        who = [a for a in apps if re.search(rf"{re.escape(a.lower())}\s+(subscribers?|users?|people)\b", q)]
+        if len(who) != 1:
+            return None
+        keep = next(a for a in apps if a != who[0])
+    return shorthand.expand(c[:m.start()] + f"APP('{keep}')" + c[m.end():])
+
+
+def fix_count_of_groups(sql: str) -> str | None:
+    """'In how many cities did Spotify have more than 100 users' written as SELECT count(DISTINCT city) ... GROUP BY city
+    HAVING ...: one row of 1 per city (2026-12-02). The groups that pass are counted instead."""
+    s = (sql or "").strip().rstrip(";")
+    at = tune._top_level(s)
+    if not at or "GROUP BY" not in at or "HAVING" not in at or "SELECT" not in at or "FROM" not in at:
+        return None
+    head = s[at["SELECT"][1]:at["FROM"][0]].strip()
+    m = re.fullmatch(r"(?is)(?:count\s*\(\s*DISTINCT\s+(.+?)\s*\)|uniq(?:Exact)?\s*\(\s*(.+?)\s*\))(?:\s+AS\s+(\w+))?", head)
+    if not m:
+        return None
+    expr = (m.group(1) or m.group(2)).strip()
+    end = min([at[c][0] for c in ("ORDER BY", "LIMIT") if c in at] or [len(s)])
+    group = s[at["GROUP BY"][1]:at["HAVING"][0]].strip()
+    if " ".join(group.split()).lower() != " ".join(expr.split()).lower():
+        return None
+    inner = f"SELECT {expr} AS grp {s[at['FROM'][0]:end].rstrip()}"
+    return f"SELECT count() AS {m.group(3) or 'n'}\nFROM (\n{inner}\n)"
+
+
+_UPDOWN_SHARE = re.compile(r"(?<![a-z])(upload|download)\s+(share|ratio|percent\w*|proportion)|(share|percent\w*|proportion|how much)"
+                           r"\b[^?]*\b(was|is|were)\s+(upload\w*|download\w*)|(upload|download)\w*\s+part")
+
+
+def updown_share_missing(question: str, sql: str) -> str | None:
+    """'Upload share of Twitter data' = Twitter's upload / Twitter's total, not Twitter's share of all traffic."""
+    q = (question or "").lower()
+    m = _UPDOWN_SHARE.search(q)
+    if not m:
+        return None
+    side = "c2s_byte_num" if "upload" in m.group(0) else "s2c_byte_num"
+    head = re.split(r"(?i)\bFROM\b", sql or "", maxsplit=1)[0]
+    if re.search(rf"(?i)sum\s*\(\s*{side}\s*\)", head):
+        return None
+    word = "upload" if side.startswith("c2s") else "download"
+    return (f"Not accepted yet: the question asks what part of the traffic was {word}: sum({side}) divided by "
+            "sum(c2s_byte_num + s2c_byte_num), over the traffic the question is about (the app or place in WHERE): "
+            f"round(100 * sum({side}) / sum(c2s_byte_num + s2c_byte_num), 2) AS {word}_share_pct. Test, and submit again.")
+
+
 def fix_group_by_measure(sql: str) -> str | None:
     """GROUP BY users (a measure's own alias) is an error in ClickHouse: take it out of the GROUP BY."""
     s = sql or ""
@@ -3724,6 +4171,8 @@ def fix_count_per_person(sql: str) -> str | None:
 def fix_count_of_list(question: str, sql: str) -> str | None:
     """'How many people / handsets ...' answered with one row per person: count the rows instead. Only for lists of
     people or devices (never day or hour lists, which would give the number of days)."""
+    if _RANKED.search((question or "").lower()):
+        return None
     s = (sql or "").strip().rstrip(";")
     if not _ENTITY_GROUP.search(s) or not _HOW_MANY.search((question or "").lower()):
         return None
@@ -3760,6 +4209,239 @@ def fix_rank_measure(question: str, sql: str, turns: list[dict] | None = None) -
     if asked[0] == "connections" and not re.search(r"(?i)count\(\s*\)", head):
         new = re.sub(r"(?i)\s+FROM\b", ",\n       count() AS connections\nFROM", new, count=1)
     return new if new != s else None
+
+
+_BY_MEASURE = (
+    ("connections", re.compile(r"\bby\s+(?:the\s+)?(?:number\s+of\s+|no\.?\s+of\s+|total\s+|most\s+)?(?:connections|sessions)\b")),
+    ("users", re.compile(r"\bby\s+(?:the\s+)?(?:number\s+of\s+|most\s+)?(?:users|people|subscribers)\b(?!\s+of\b)")),
+    ("upload", re.compile(r"\bby\s+(?:the\s+)?(?:upload(?:ed)?(?:\s+(?:data|volume))?|data\s+uploaded)\b")),
+    ("download", re.compile(r"\bby\s+(?:the\s+)?(?:download(?:ed)?(?:\s+(?:data|volume))?|data\s+downloaded)\b")),
+    ("volume", re.compile(r"\bby\s+(?:the\s+)?(?:data(?:\s+(?:volume|usage|used))?|volume|usage|traffic|total\s+data)\b")),
+)
+_ORDER_KEY = {"connections": "count() DESC", "users": "uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) DESC",
+              "upload": "sum(c2s_byte_num) DESC", "download": "sum(s2c_byte_num) DESC",
+              "volume": "sum(c2s_byte_num + s2c_byte_num) DESC"}
+
+
+def _key_kind(expr: str) -> str | None:
+    e = re.sub(r"\s+", "", expr.lower())
+    if "uniq" in e or "distinct" in e:
+        return "users"
+    if re.search(r"sum\(c2s_byte_num\+s2c_byte_num\)|sum\(s2c_byte_num\+c2s_byte_num\)", e):
+        return "volume"
+    if "sum(c2s_byte_num)" in e:
+        return "upload"
+    if "sum(s2c_byte_num)" in e:
+        return "download"
+    if re.fullmatch(r"\(?count\(\)\)?", re.sub(r"(desc|asc)$", "", e)):
+        return "connections"
+    return None
+
+
+def fix_order_by_named_measure(question: str, sql: str) -> str | None:
+    """'Top 10 areas by number of connections, with upload volume' sorted by upload (2026-12-03). The measure after
+    'by' decides the order; the other columns stay."""
+    q = (question or "").lower()
+    asked = {k for k, rx in _BY_MEASURE if rx.search(q)}
+    if len(asked) != 1:
+        return None
+    want = asked.pop()
+    s = sql or ""
+    if len(re.findall(r"(?i)\bSELECT\b", s)) != 1:
+        return None
+    at = tune._top_level(s)
+    if not at or "ORDER BY" not in at or "GROUP BY" not in at or "SELECT" not in at:
+        return None
+    end = min([at[c][0] for c in ("LIMIT", "SETTINGS") if c in at and at[c][0] > at["ORDER BY"][0]] or [len(s)])
+    keys = _split_top(s[at["ORDER BY"][1]:end])
+    if not keys:
+        return None
+    first = re.sub(r"(?i)\s+(ASC|DESC)\s*$", "", keys[0].strip())
+    aliases = {m.group(2).lower(): m.group(1) for m in (re.fullmatch(r"(?is)\s*(.*?)\s+AS\s+(\w+)\s*", i)
+                                                        for i in _split_top(s[at["SELECT"][1]:at["FROM"][0]])) if m}
+    have = _key_kind(aliases.get(first.lower(), first))
+    if have is None or have == want:
+        return None
+    keys[0] = " " + _ORDER_KEY[want]
+    return s[:at["ORDER BY"][1]] + ",".join(keys).rstrip() + (" " if end < len(s) else "") + s[end:]
+
+
+_SERVER_PLACE_ASKED = re.compile(r"servers?\s+(located|hosted|based|sitting|placed)|(located|hosted)\s+(in|at|outside)|"
+                                 r"server\s+(location|country|city|place)|servers?\s+(in|at|outside|abroad|from)\b|"
+                                 r"where\s+(are|is)\s+the\s+servers?|abroad|(pakistani|local|domestic|international|foreign|"
+                                 r"overseas|\w+an|\w+ese|\w+-based)\s+servers?")
+
+
+def fix_unasked_server_location(question: str, sql: str) -> str | None:
+    """A server_location filter nobody asked for: 'server ports in Hyderabad' got IN_CITY('Hyderabad') AND
+    server_location = 'Hyderabad Pakistan' (empty), or endsWith(server_location, 'Pakistan') (2026-12-03)."""
+    q = re.sub(r"server[\s_-]+(ports?|ips?|names?|address\w*)", r"\1", (question or "").lower())
+    if _SERVER_PLACE_ASKED.search(q):
+        return None
+    s = sql or ""
+    cond = (r"(?:endsWith\(\s*server_location\s*,\s*'[^']*'\s*\)|server_location\s*(?:=|!=|LIKE|ILIKE)\s*'[^']*'|"
+            r"server_location\s+(?:NOT\s+)?IN\s*\([^()]*\))")
+    if not re.search(cond, s, re.I):
+        return None
+    new = re.sub(rf"(?i)\s+AND\s+{cond}", "", s)
+    new = re.sub(rf"(?i)(\bWHERE\s+){cond}\s+AND\s+", r"\1", new)
+    return new if new != s else None
+
+
+def fix_near_excludes_the_person(question: str, sql: str) -> str | None:
+    """'5 users near the third one' limited to that person (subscriber_id IN ('139053upf')): the answer was the person
+    alone (2026-12-03). Everyone else is searched."""
+    if not re.search(r"(?i)\b(near\w*|closest|around|close to|nearby|paas)\b", question or ""):
+        return None
+    s = sql or ""
+    c = shorthand.compress(s)
+    who = re.findall(r"KM_FROM\('([^',]+)'\)", c)
+    if not who:
+        return None
+    w = re.escape(who[0])
+    # The person alone, or the person in all their stored forms ('923008524924', '03008524924'; 2026-12-03).
+    new = re.sub(rf"(?i)\bsubscriber_id\s+IN\s*\(([^()]*'{w}'[^()]*)\)",
+                 lambda m: f"subscriber_id NOT IN ({m.group(1)}) AND IDENTIFIED", c)
+    new = re.sub(rf"(?i)\bsubscriber_id\s*=\s*'{w}'(?!\s*\))", f"subscriber_id != '{who[0]}' AND IDENTIFIED", new)
+    if new == c:
+        return None
+    return shorthand.expand(new)
+
+
+def fix_hours_of_activity(question: str, sql: str) -> str | None:
+    """'At which hours was the first one active, all apps, connections per hour' came back per calendar hour AND per
+    app (2026-12-03). 'All apps' means no app filter, not one row per app; 'at which hours' means the hour of the day."""
+    q = (question or "").lower()
+    c = shorthand.compress(sql or "")
+    new = c
+    if re.search(r"\b(at\s+)?(which|what)\s+hours?\b|hours?\s+of\s+the\s+day", q) and not re.search(
+            r"each day|per day|by day|daily|date|timeline|hour by hour|over the days", q):
+        new = re.sub(r"toStartOfHour\(\s*LOCAL_TIME\s*\)", "HOUR", new)
+    if re.search(r"\ball (the )?apps\b|\bany app\b|\bevery app\b", q) and not re.search(
+            r"(per|each|by|which|what|every)\s+apps?\b|apps?[\s-]wise|for each app|breakdown|split", q):
+        at = tune._top_level(new)
+        if at and "GROUP BY" in at and "SELECT" in at:
+            m = re.search(r"(?:APP_NAME|app_label)\s+AS\s+(\w+)\s*,\s*", new[at["SELECT"][1]:at["FROM"][0]])
+            if m and (end := at.get("GROUP BY")):
+                alias = m.group(1)
+                head = new[:at["SELECT"][1]] + new[at["SELECT"][1]:at["FROM"][0]].replace(m.group(0), "", 1)
+                rest = new[at["FROM"][0]:]
+                rest = re.sub(rf"(?i)(GROUP BY\s+[^\n]*?),\s*{alias}\b", r"\1", rest)
+                rest = re.sub(rf"(?i)(GROUP BY\s+){alias}\s*,\s*", r"\1", rest)
+                new = head + rest
+    return shorthand.expand(new) if new != c else None
+
+
+def fix_family_names_in_filter(sql: str) -> str | None:
+    """app_label IN ('TikTok', 'YouTube', 'WhatsApp') written with the names shown in an answer: YouTube and WhatsApp
+    are no stored labels, so 3 of 5 apps came back (2026-12-03). Each shown name becomes its stored labels."""
+    s = sql or ""
+    shown = concepts.app_families()
+
+    def widen(m):
+        values = re.findall(r"'((?:[^'\\]|\\.)*)'", m.group(2))
+        if not any(v in shown and v not in shown[v] for v in values):  # a shown name that is no stored label
+            return m.group(0)
+        out = context._stored_values("app_label", values)
+        return f"app_label {m.group(1) or ''}IN (" + ", ".join("'" + v.replace("'", "\\'") + "'" for v in out) + ")"
+
+    new = re.sub(r"(?i)\bapp_label\s+(NOT\s+)?IN\s*\(([^()]*)\)", widen, s)
+    def widen_one(m):
+        v = m.group(1)
+        if v not in shown or v in shown[v]:
+            return m.group(0)
+        return "app_label IN (" + ", ".join("'" + x.replace("'", "\\'") + "'" for x in shown[v]) + ")"
+
+    new = re.sub(r"(?i)\bapp_label\s*=\s*'((?:[^'\\]|\\.)*)'", widen_one, new)
+    return new if new != s else None
+
+
+def fix_sum_over_groups(question: str, sql: str) -> str | None:
+    """'Quetta and Faisalabad, each city separately' answered as SELECT sum(x) FROM (... GROUP BY city): one total of
+    both (2026-12-03). The grouped rows are the answer."""
+    q = (question or "").lower()
+    if not re.search(r"separately|each (city|one|app|isp)|per (city|app|isp)|side by side|compare|comparison|\bvs\b|versus", q):
+        return None
+    s = (sql or "").strip().rstrip(";")
+    m = re.fullmatch(r"(?is)\s*SELECT\s+(.*?)\s+FROM\s*\((.*)\)\s*(?:AS\s+\w+\s*)?", s)
+    if not m or not all(re.fullmatch(r"(?is)\s*sum\(\s*\w+\s*\)(\s+AS\s+\w+)?\s*", i) for i in _split_top(m.group(1))):
+        return None
+    inner = m.group(2).strip()
+    at = tune._top_level(inner)
+    if not at or "GROUP BY" not in at:
+        return None
+    return inner
+
+
+def fix_extra_series(question: str, sql: str) -> str | None:
+    """Grouped by day AND hour when the question asks for one of them: the other is dropped. 2026-12-02: 'per hour of
+    the day' came back as day x hour rows, copied from the answer before."""
+    q = (question or "").lower()
+    hour = bool(dialogue._HOUR_SERIES.search(q) or "hour of the day" in q)
+    day = bool(dialogue._DAY_SERIES.search(q))
+    if hour == day:
+        return None
+    # Only a breakdown the question never mentions: "peak hour per day" keeps both, "which day" keeps the day.
+    if day and re.search(r"(?<![a-z])(hours?|hourly|ghant\w*)(?![a-z])", q):
+        return None
+    if hour and re.search(r"(?<![a-z])(which|what|busiest|peak|top|best|worst|highest|lowest)\s+(day|date)s?(?![a-z])", q):
+        return None
+    c = shorthand.compress(sql or "")
+    at = tune._top_level(c)
+    if not at or "GROUP BY" not in at or "SELECT" not in at:
+        return None
+    drop = "DAY" if hour else "HOUR"
+    m = re.search(rf"(?<![\w(]){drop}\s+AS\s+(\w+)\s*,\s*", c[at["SELECT"][1]:at["FROM"][0]])
+    keep = re.search(rf"(?<![\w(]){'HOUR' if hour else 'DAY'}\s+AS\s+\w+", c[at["SELECT"][1]:at["FROM"][0]])
+    if not m or not keep:
+        return None
+    alias = m.group(1)
+    head = c[:at["SELECT"][1]] + c[at["SELECT"][1]:at["FROM"][0]].replace(m.group(0), "", 1)
+    rest = c[at["FROM"][0]:]
+    rest = re.sub(rf"(?i)(GROUP BY|ORDER BY)(\s+)(?:{alias}|{drop})\s*,\s*", r"\1\2", rest)
+    rest = re.sub(rf"(?i),\s*(?:{alias}|{drop})\b(?!\s*\()", "", rest)
+    new = shorthand.expand(head + rest)
+    return new if new != sql else None
+
+
+def fix_stale_empty_filter(sql: str) -> str | None:
+    """client_asn != '' belongs to a ranking of ISPs; carried into the next ranking (areas) it drops records
+    (2026-12-02: the area order changed). Removed when the column is used nowhere else in the query."""
+    s = sql or ""
+    new = s
+    for col in ("client_asn", "requested_server", "server_asn", "server_location", "app_category"):
+        cond = rf"{col}\s*!=\s*''"
+        if not re.search(cond, new):
+            continue
+        if len(re.findall(rf"\b{col}\b", new)) != len(re.findall(cond, new)):
+            continue
+        new = re.sub(rf"(?i)\bAND\s+{cond}\s*", "", new)
+        new = re.sub(rf"(?i){cond}\s+AND\s+", "", new)
+    return new if new != s else None
+
+
+def fix_show_sort_direction(sql: str) -> str | None:
+    """Ranked by download (or upload) but only the total volume is shown: the person cannot see why the rows come in
+    that order (2026-12-02: 'top 10 apps by download' showed volume_gb only). The sorted measure is added."""
+    s = sql or ""
+    at = tune._top_level(s)
+    if not at or "ORDER BY" not in at or "SELECT" not in at or "FROM" not in at:
+        return None
+    end = min([at[c][0] for c in ("LIMIT", "SETTINGS") if c in at and at[c][0] > at["ORDER BY"][0]] or [len(s)])
+    first = (_split_top(s[at["ORDER BY"][1]:end]) or [""])[0]
+    m = re.match(r"(?is)\s*\(?\s*sum\(\s*(c2s_byte_num|s2c_byte_num)\s*\)", first)
+    if not m:
+        return None
+    side = m.group(1)
+    head = s[at["SELECT"][1]:at["FROM"][0]]
+    if re.search(rf"(?i)sum\(\s*{side}\s*\)", head):
+        return None
+    unit, div = ("mb", "1e6") if re.search(r"(?i)/\s*1e6|_mb\b", head) else ("gb", "1e9")
+    word = "download" if side == "s2c_byte_num" else "upload"
+    items = _split_top(head)
+    col = f" round(sum({side}) / {div}, 2) AS {word}_{unit}"
+    items.insert(1 if len(items) > 1 else len(items), col)
+    return s[:at["SELECT"][1]] + ",".join(items).rstrip() + "\n" + s[at["FROM"][0]:]
 
 
 _GROUPABLE = ("client_asn", "requested_server", "loc", "server_asn", "server_location", "app_category")
@@ -3925,10 +4607,35 @@ def fix_per_user_numerator(question: str, sql: str) -> str | None:
 # "What percentage of Jazz users in Lahore used TikTok": a share of PEOPLE. Bench 2026-11-26: TikTok's share of the
 # data (11.75%) came back instead of the share of people (100%), and the second query made the same mistake.
 _PEOPLE_SHARE_Q = re.compile(r"(?<![a-z])(percent(age)?|share|proportion|fraction|portion|%)\s+of\s+(the\s+|all\s+)?"
-                             r"(\w+\s+){0,3}?(users|people|subscribers|customers|persons)(?![a-z])")
+                             r"(\w+\s+){0,3}?(users|people|subscribers|customers|persons)(?![a-z])"
+                             # "Out of all subscribers in Sialkot, what % used ChatGPT?" (2026-12-02)
+                             r"|(?<![a-z])(out of|of all|among)\s+(the\s+|all\s+)?(\w+\s+){0,2}?(users|people|subscribers|customers)"
+                             r"\b[^?]*?(what|which)\s+(%|percent(age)?|share|proportion|fraction)")
 _TRAFFIC_SHARE_Q = re.compile(r"(?<![a-z])(data|traffic|volume|bandwidth|usage|connections?|sessions?|bytes|gb|mb|"
                               r"time|duration|minutes|hours)(?![a-z])")
 _BYTES = "c2s_byte_num + s2c_byte_num"
+
+
+_ROW_SUM_SHARE = re.compile(r"(?is)sumIf\(\s*([^,()]*\([^()]*\)[^,()]*|[^,()]+)\s*,\s*([^()]*\([^()]*\)[^()]*|[^()]+)\)\s*/\s*sum\(\s*([^()]*\([^()]*\)[^()]*|[^()]+)\)")
+
+
+def people_share_as_rows(question: str, sql: str) -> str | None:
+    """'What % of people used ChatGPT' written as sumIf(<condition>, ...) / sum(<condition>): a sum of 0/1 conditions
+    counts records, not people (2026-12-02: 0.87% instead of 83%)."""
+    q = (question or "").lower()
+    if not _PEOPLE_SHARE_Q.search(q) or _TRAFFIC_SHARE_Q.search(q):
+        return None
+    head = re.split(r"(?i)\bFROM\b", sql or "", maxsplit=1)[0]
+    # A people count WITH the condition in the numerator is right; a people count only in the denominator is not
+    # (2026-12-02: sumIf(1, <Snapchat>) / users = 1,387%).
+    if re.search(r"(?i)uniqExactIf\(\s*subscriber_id\s*,[^/]*\bAND\b", head) or "byte_num" in head:
+        return None
+    if not re.search(r"(?i)sumIf\s*\(|countIf\s*\(", head):
+        return None
+    return ("Not accepted yet: the question asks what share of PEOPLE did something. A sum or count over records counts "
+            "connections. Use: round(100 * uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0 AND <the app's or "
+            "condition's filter>) / uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0), 2) AS share_pct, with "
+            "only the period and place in WHERE. Test, and submit again.")
 
 
 def fix_people_share(question: str, sql: str) -> str | None:
@@ -3994,6 +4701,49 @@ def fix_city_endings(sql: str) -> str | None:
     return new if new != s else None
 
 
+_FOREIGN_WORDS = re.compile(r"(?<![a-z])(foreign|abroad|outside pakistan|other countries|countries|country|international|"
+                            r"world|overseas|afghanistan|india|china|united states|usa|uae|dubai|kabul|singapore)(?![a-z])")
+
+
+def fix_city_ranking(question: str, sql: str) -> str | None:
+    """A ranking of cities is of Pakistani cities unless the question is about other countries (2026-12-02: Los Angeles
+    and Beijing in 'which 5 cities'). A ranking by an average per person leaves out places with fewer than 100 people,
+    where one or two heavy users decide the average (Malakwal: 120.9 MB per user)."""
+    s = sql or ""
+    if _FOREIGN_WORDS.search((question or "").lower()):
+        return None
+    at = tune._top_level(s)
+    if not at or "GROUP BY" not in at or "WHERE" not in at:
+        return None
+    end_group = min([at[c][0] for c in ("HAVING", "ORDER BY", "LIMIT") if c in at] or [len(s)])
+    group = s[at["GROUP BY"][1]:end_group]
+    head = s[at["SELECT"][1]:at["FROM"][0]]
+    alias = re.search(r"(?is)splitByString\(\s*', '\s*,\s*loc\s*\)\[-1\]\s*\)?(?:\s*,\s*' Pakistan'\s*,\s*''\s*\))?\s+AS\s+(\w+)", head)
+    if "splitByString(', ', loc)[-1]" not in group and not (alias and re.search(rf"(?<![\w.]){alias.group(1)}(?!\w)", group)):
+        return None
+    where = s[at["WHERE"][1]:at["GROUP BY"][0]]
+    new = s
+    if not re.search(r"(?i)endsWith\(\s*loc\s*,\s*' Pakistan'\s*\)|endsWith\(\s*splitByString[^)]*\)\[-1\]\s*,\s*'Pakistan'", where):
+        new = new[:at["GROUP BY"][0]].rstrip() + "\n  AND endsWith(loc, ' Pakistan')\n" + new[at["GROUP BY"][0]:]
+    if not re.search(r"(?i)NOT\s+IN\s*\(\s*'Pakistan'", s):
+        # 'Pakistan' alone is an unknown city and 'Punjab Pakistan' a province only: not cities (2026-12-02: 46 'cities')
+        at1 = tune._top_level(new)
+        new = (new[:at1["GROUP BY"][0]].rstrip() + f"\n  AND {concepts.LOC_CITY} NOT IN ('Pakistan', 'Punjab Pakistan', "
+               "'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan', 'Balochistan Pakistan')\n" + new[at1["GROUP BY"][0]:])
+    at2 = tune._top_level(new)
+    order = new[at2["ORDER BY"][1]:at2["LIMIT"][0] if "LIMIT" in at2 else len(new)] if "ORDER BY" in at2 else ""
+    per_person = re.search(r"(?i)/\s*(uniqExactIf\(\s*subscriber_id|users\b)|\bavg\w*\(|per_user", order + " " + head)
+    enough = "uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) >= 100"
+    if per_person and "ORDER BY" in at2:
+        having = new[at2["HAVING"][1]:at2["ORDER BY"][0]] if "HAVING" in at2 else ""
+        if enough not in having and not re.search(r"(?i)(\busers\b|\)\s*\))\s*>=?\s*\d", having):
+            if "HAVING" in at2:  # the AI's own HAVING (2026-12-02: leaving out 'Pakistan'): the minimum is added to it
+                new = new[:at2["ORDER BY"][0]].rstrip() + f" AND {enough}\n" + new[at2["ORDER BY"][0]:]
+            else:
+                new = new[:at2["ORDER BY"][0]].rstrip() + f"\nHAVING {enough}\n" + new[at2["ORDER BY"][0]:]
+    return new if new != s else None
+
+
 def fix_location_column(sql: str) -> str | None:
     """Team decision 2026-11-27: location always comes from loc, never client_location. The city is the last part of
     loc ('House 443, Street 35, Town Ward, Lahore Pakistan' -> 'Lahore Pakistan'); records without loc
@@ -4043,6 +4793,119 @@ def fix_tiebreak(sql: str) -> str | None:
     second = "sum(c2s_byte_num + s2c_byte_num) DESC" if _measure_kind(keys[0]) == "connections" else "count() DESC"
     new_clause = clause.rstrip() + f", {second}" + (" " if end_m else "")
     return s[:start] + new_clause + (tail[end_m.start():] if end_m else "")
+
+
+def fix_negation_inside_filter(sql: str) -> str | None:
+    """'Users of A who never used B' written as WHERE <A> ... GROUP BY subscriber_id HAVING countIf(<B>) = 0: inside A's
+    records B never occurs, so every user of A is counted (2026-12-02: 1,569 instead of 206; the second query agreed).
+    A moves from WHERE to the HAVING: countIf(<A>) > 0 AND countIf(<B>) = 0, over all of each person's records."""
+    s = sql or ""
+    for sub_m in [None, *re.finditer(r"(?i)\(\s*SELECT\b", s)]:
+        start = 0 if sub_m is None else sub_m.start() + 1
+        end = len(s) if sub_m is None else _call_end(s, sub_m.start()) - 1
+        part = s[start:end]
+        at = tune._top_level(part)
+        if not at or "WHERE" not in at or "GROUP BY" not in at or "HAVING" not in at:
+            continue
+        g_end = at["HAVING"][0]
+        if part[at["GROUP BY"][1]:g_end].strip().lower() != "subscriber_id":
+            continue
+        h_end = min([at[c][0] for c in ("ORDER BY", "LIMIT") if c in at] or [len(part)])
+        having = part[at["HAVING"][1]:h_end]
+        if not re.search(r"(?i)countIf\(\s*app_label\s+(IN\s*\([^()]*\)|=\s*'[^']*')\s*\)\s*=\s*0", having):
+            continue
+        where = part[at["WHERE"][1]:at["GROUP BY"][0]]
+        m = re.search(r"(?i)\s+AND\s+(app_label\s+(?:IN\s*\([^()]*\)|=\s*'[^']*'))|(app_label\s+(?:IN\s*\([^()]*\)|=\s*'[^']*'))\s+AND\s+",
+                      where)
+        if not m:
+            continue
+        cond = m.group(1) or m.group(2)
+        new_where = where.replace(m.group(0), " " if m.group(1) else "", 1)
+        new_part = (part[:at["WHERE"][1]] + new_where + part[at["GROUP BY"][0]:at["HAVING"][1]]
+                    + f" countIf({cond}) > 0 AND" + part[at["HAVING"][1]:])
+        return s[:start] + new_part + s[end:]
+    return None
+
+
+def fix_per_app_user(question: str, sql: str) -> str | None:
+    """'Average data per Instagram user' with Instagram only inside sumIf: the people are everyone. Instagram's filter
+    goes to WHERE, so the data and the people are both Instagram's (2026-12-02: 0.36 instead of 0.43 MB)."""
+    if not _safe(per_app_user_denominator, question, sql):
+        return None
+    s = sql or ""
+    m = re.search(r"(?is)sumIf\(\s*((?:[^,()]|\([^()]*\))+),\s*(app_label\s+IN\s*\([^()]*\))\s*(AND\s+)?([^()]*(?:\([^()]*\))?[^()]*)?\)", s)
+    if not m:
+        return None
+    cond = m.group(2)
+    rest = (m.group(4) or "").strip()
+    new_call = f"sumIf({m.group(1).strip()}, {rest})" if rest else f"sum({m.group(1).strip()})"
+    new = s.replace(m.group(0), new_call, 1)
+    at = tune._top_level(new)
+    if not at or "WHERE" not in at:
+        return None
+    end = min([at[c][0] for c in ("GROUP BY", "HAVING", "ORDER BY", "LIMIT") if c in at] or [len(new)])
+    return new[:end].rstrip() + f" AND {cond}" + (" " + new[end:].lstrip() if end < len(new) else "")
+
+
+def fix_named_unit(question: str, sql: str) -> str | None:
+    """'in MB' asked and a column named _mb holds bytes (no division): divide it (2026-12-02: 359,496 'MB')."""
+    q = (question or "").lower()
+    want = re.search(r"(?<![a-z])(?:in\s+)?(mb|gb|kb|megabytes?|gigabytes?)(?![a-z])", q)
+    if not want:
+        return None
+    unit = {"m": "mb", "g": "gb", "k": "kb"}[want.group(1)[0]]
+    div = {"mb": "1e6", "gb": "1e9", "kb": "1e3"}[unit]
+    s = sql or ""
+    at = tune._top_level(s)
+    if not at or "SELECT" not in at or "FROM" not in at:
+        return None
+    head = s[at["SELECT"][1]:at["FROM"][0]]
+    items = _split_top(head)
+    changed = False
+    for k, item in enumerate(items):
+        m = re.fullmatch(r"(?is)(\s*)(.*?)\s+AS\s+(\w+)(\s*)", item)
+        if not m or "byte_num" not in m.group(2) or re.search(r"(?i)/\s*(1e[369]|1000+|1024)", m.group(2)):
+            continue
+        if not re.search(rf"(?i)(^|_){unit}($|_)|per_user|avg|average", m.group(3)):
+            continue
+        expr = m.group(2)
+        r = re.fullmatch(r"(?is)round\((.*),\s*(\d+)\s*\)", expr.strip())
+        new = f"round(({r.group(1)}) / {div}, {r.group(2)})" if r else f"round(({expr}) / {div}, 2)"
+        items[k] = f"{m.group(1)}{new} AS {m.group(3)}{m.group(4)}"
+        changed = True
+    if not changed:
+        return None
+    return s[:at["SELECT"][1]] + " " + ",".join(items).strip() + "\n" + s[at["FROM"][0]:]
+
+
+def fix_background_outside_app_ranking(question: str, sql: str) -> str | None:
+    """Background labels are left out of APP rankings only. Categories, cities, ISPs, hours count all their traffic
+    (2026-12-02: Web_Browsing lost SSL's 5 GB in a category ranking)."""
+    if _NO_BACKGROUND.search((question or "").lower()):
+        return None
+    s = sql or ""
+    if not re.search(r"(?is)app_label\s+NOT\s+IN\s*\(\s*'SSL'", s):
+        return None
+    at = tune._top_level(s)
+    if not at:
+        return None
+    if "GROUP BY" not in at:
+        # One total ("overall total connections with these filters" after an app ranking) counts all traffic
+        # (2026-12-03: 9,737 instead of 15,568). Not when the question is about apps.
+        if len(re.findall(r"(?i)\bSELECT\b", s)) != 1 or re.search(r"(?<![a-z])(apps?|applications?)(?![a-z])",
+                                                                    (question or "").lower()):
+            return None
+        return fix_background_included(s, "including background traffic")
+    end = min([at[c][0] for c in ("HAVING", "ORDER BY", "LIMIT") if c in at] or [len(s)])
+    group = s[at["GROUP BY"][1]:end].lower()
+    head = s[at["SELECT"][1]:at["FROM"][0]].lower()
+    app_alias = re.findall(r"(?:app_label|multiif\(.*?app_label[^)]*\).*?)\s+as\s+(\w+)", head, re.S)
+    if "app_label" in group or any(a in group for a in app_alias) or "subscriber_id" in group:
+        return None
+    return fix_background_included(s, "including background traffic")
+
+
+_NO_BACKGROUND = re.compile(r"(?<![a-z])(background|excluding|without ssl|real apps|apps people)(?![a-z])")
 
 
 def fix_background_included(sql: str, question: str = "") -> str | None:
@@ -4286,6 +5149,10 @@ def question_period(question: str, data_range: dict):
     keys = {key for rx, key in _PERIOD_WORDS if rx.search(q)}
     if "day_before" in keys:
         keys.discard("day")
+    if "all" in keys and (len(keys) > 1 or re.search(_ONE_DATE, q, re.I) or re.search(rf"{_MON}\s+20\d\d", q, re.I)):
+        keys.discard("all")  # "share of all data in Karachi yesterday / on 6th november": all the traffic, in that period
+        if not keys and re.search(_ONE_DATE, q, re.I):
+            return None
     default = False
     if not keys and not _TIME_REF.search(q) and not is_follow_up(question) and not context.refers_back(question):
         keys, default = {"7d"}, True
@@ -4624,8 +5491,145 @@ _LIST_OTHER = re.compile(
     r"downloaded|uploaded|made|called|played|spent|tried)(?![a-z])")
 
 
+# Words between "the highest" and "user" that make it a measure per person, not a person: "the highest average data per
+# user" (2026-12-02: cities ranked by data per user were answered as one person's cities).
+_NOT_A_MEASURE = r"(?:(?!(?:per|average|avg|mean|data|volume|usage|traffic|connections?|share|percent\w*|number|count|amount)\b)\w+\s+){0,4}?"
+# "Which apps did the heaviest WhatsApp user use": a question about the apps (or sites, hours...) of one person picked by
+# a ranking, not a list of people (2026-12-02: it was answered with the list of the heaviest users).
+_OF_TOP_PERSON = re.compile(
+    r"(?<![a-z])(apps?|applications?|websites?|sites?|domains?|categor(?:y|ies)|hours?|days?|isps?|providers?|cit(?:y|ies)|"
+    r"areas?|servers?|address(?:es)?|imei|imsi|ip)\b[^?.]*?\b(?:the|this|that)\s+(?:single\s+)?(?:\w+\s+){0,3}?"
+    r"(heaviest|biggest|largest|top|most active|highest|first|number one|no\.? ?1)\s+" + _NOT_A_MEASURE +
+    r"(user|subscriber|person|customer|number(?!\s+of\b)|account)(?!s)\b")
+
+
+# The other order: "For the heaviest TikTok user in Quetta, what were their top apps", "the top Netflix user's websites".
+_TOP_PERSON_FIRST = re.compile(
+    r"(?<![a-z])(?:the|this|that)\s+(?:\w+\s+){0,3}?(heaviest|biggest|largest|top|most active|highest|number one|no\.? ?1)\s+"
+    + _NOT_A_MEASURE + r"(user|subscriber|person|customer|number(?!\s+of\b)|account)(?:'s|s')?\b[^?]*?\b(?:their|his|her|its|the user's|"
+    r"(?<=user's )|(?<=subscriber's ))?\s*(?:top\s+|most used\s+|favourite\s+|favorite\s+)?"
+    r"(apps?|applications?|websites?|sites?|domains?|categor(?:y|ies)|hours?|isps?|address(?:es)?|imei|imsi)\b")
+
+
+def _top_person(question: str):
+    """(what is asked about, the ranking word, the person word) or None."""
+    q = (question or "").lower()
+    if re.search(r"(?<![a-z])per\s+(user|person|subscriber|head|customer)(?![a-z])", q):
+        return None
+    if (m := _OF_TOP_PERSON.search(q)):
+        return m.group(1), m.group(2), m.group(3)
+    if re.search(r"(?<![a-z])per\s+(user|person|subscriber|head|customer)(?![a-z])", q):
+        return None
+    if (m := _TOP_PERSON_FIRST.search(q)) and re.search(r"(?<![a-z])(their|his|her|he|she|him|they|them|user's|subscriber's|person's)(?![a-z])", q):
+        return m.group(3), m.group(1), m.group(2)
+    return None
+
+
+def asks_about_top_person(question: str) -> bool:
+    return _top_person(question) is not None
+
+
+def top_person_shape(question: str, sql: str) -> str | None:
+    """The apps (or sites, hours...) of the one top person: the SQL must pick the person in a subquery and then answer
+    about them, not list the people."""
+    if not asks_about_top_person(question):
+        return None
+    s = sql or ""
+    picked = re.search(r"(?is)subscriber_id\s*(=|IN)\s*\(\s*SELECT\b.*?\bLIMIT\s+\d+", s) or re.search(
+        r"(?i)subscriber_id\s*(=\s*'|IN\s*\(\s*')", s)
+    at = tune._top_level(s)  # the outer query: the subquery that picks the person groups by subscriber_id on purpose
+    if picked and at and "GROUP BY" in at:
+        end = min([at[c][0] for c in ("HAVING", "ORDER BY", "LIMIT") if c in at] or [len(s)])
+        if not re.search(r"(?<![\w.])subscriber_id(?!\w)", s[at["GROUP BY"][1]:end]):
+            return None
+    elif picked:
+        return None
+    # Not picked at all (the totals of everyone: 2026-12-02), or picked and then listed per person.
+    what, rank, who = _top_person(question)
+    return (f"Not accepted yet: the question asks about the {what} of ONE person (the {rank} {who}), "
+            "not for a list of people. Pick that person in a subquery and answer about them: SELECT <the "
+            f"{what}>, <measure> FROM ... WHERE <period> AND subscriber_id = (SELECT subscriber_id FROM ... WHERE "
+            "<period and the filters that define the ranking> AND position(subscriber_id, '_') = 0 GROUP BY subscriber_id "
+            "ORDER BY <the ranking measure> DESC LIMIT 1) GROUP BY <the column asked> ORDER BY <measure> DESC. The "
+            "subquery's filters (app, city) only choose the person; the outer query covers everything they did. Test, and "
+            "submit again.")
+
+
+def fix_call_labels(question: str, sql: str) -> str | None:
+    """'How many people made WhatsApp calls': the app's call label only, not every WhatsApp label (2026-12-02: 118,625
+    WhatsApp users instead of 252 callers)."""
+    calls = concepts.call_labels(question)
+    s = sql or ""
+    new = s
+    for name, voip in calls.items():
+        if any(f"'{v}'" in s for v in voip) and not re.search(r"(?i)app_label\s+IN\s*\(([^()]*)\)", s):
+            continue
+        whole = set(concepts.app_names().get(name) or []) | set(concepts.app_families().get(name.title()) or [])
+        for m in re.finditer(r"(?i)app_label\s+IN\s*\(([^()]*)\)", s):
+            labs = set(re.findall(r"'([^']+)'", m.group(1)))
+            if labs and labs & set(voip) and len(labs) > len(voip) and labs <= whole | set(voip):
+                new = new.replace(m.group(0), "app_label IN (" + ", ".join(f"'{v}'" for v in voip) + ")")
+            elif labs and not labs & set(voip) and labs <= whole:
+                new = new.replace(m.group(0), "app_label IN (" + ", ".join(f"'{v}'" for v in voip) + ")")
+    return new if new != s else None
+
+
+def fix_top_person_outer(question: str, sql: str) -> str | None:
+    """The app filter that picks the top person ('the heaviest Instagram user') is not a filter on what they did: their
+    websites are all their websites (2026-12-02: only their Instagram hosts were shown). Unless the question limits it
+    ("their Instagram sites", "on Instagram")."""
+    found = _top_person(question)
+    if not found or found[0].startswith(("isp", "address", "imei", "imsi")):
+        return None
+    q = (question or "").lower()
+    s = sql or ""
+    sub_m = re.search(r"(?is)subscriber_id\s*(?:=|IN)\s*\(\s*SELECT\b", s)
+    if not sub_m:
+        return None
+    start = sub_m.end() - len("SELECT")
+    depth, i = 1, start
+    while i < len(s) and depth:
+        depth += {"(": 1, ")": -1}.get(s[i], 0)
+        i += 1
+    inner, outer = s[start:i], s[:sub_m.start()] + s[i:]
+    outer_where = re.split(r"(?i)\bGROUP\s+BY\b", re.split(r"(?i)\bWHERE\b", s[:sub_m.start()], maxsplit=1)[-1])[0]
+    new_head = s[:sub_m.start()]
+    for m in re.finditer(r"(?i)\s+AND\s+(app_label\s+IN\s*\([^()]*\))|(app_label\s+IN\s*\([^()]*\))\s+AND\s+", outer_where):
+        cond = m.group(1) or m.group(2)
+        if cond not in inner:
+            continue
+        names = [n for n in concepts.apps_in(q) if n.lower() in cond.lower() or any(
+            lab in cond for lab in (concepts.app_names().get(n) or []))]
+        if any(re.search(rf"(?<![a-z])(on|in|of|via|through|using|for)\s+{re.escape(n.lower())}\b[^?]*?(sites?|websites?|"
+                         rf"hours?|apps?|categor\w*)|(their|his|her)\s+{re.escape(n.lower())}", q) for n in names):
+            return None
+        new_head = new_head.replace(m.group(0), " " if m.group(1) else "", 1)
+    new = new_head + s[sub_m.start():]
+    return new if new != s else None
+
+
+_SITE_GROUP = re.compile(r"(?is)\bGROUP\s+BY\s+(?:requested_server|website|websites|site|domain|host)\b")
+
+
+def fix_site_ranking(sql: str) -> str | None:
+    """A ranking of websites leaves out records with no hostname (the empty '' row came back after it was removed once)."""
+    s = sql or ""
+    if not _SITE_GROUP.search(s) or not re.search(r"(?i)requested_server\s+AS\s+\w+|SELECT\s+requested_server\b", s):
+        return None
+    if re.search(r"(?i)requested_server\s*(!=|<>)\s*''|requested_server\s*(=|IN|LIKE|ILIKE)|notEmpty\(\s*requested_server", s):
+        return None
+    at = tune._top_level(s)
+    if not at or "WHERE" not in at or "GROUP BY" not in at:
+        return None
+    return s[:at["GROUP BY"][0]].rstrip() + "\n  AND requested_server != ''\n" + s[at["GROUP BY"][0]:]
+
+
 def wants_subscriber_list(question: str) -> bool:
     q = (question or "").lower()
+    if asks_about_top_person(q):
+        return False
+    if re.search(r"(?<![a-z])(share|percent|percentage|proportion|what %|fraction|ratio|average|avg)(?![a-z])|%", q):
+        return False  # "share of Sialkot users who used Twitter": one number, not a list (2026-12-02)
     m = _LIST_HEAD.search(q)
     if m and not _NOT_PEOPLE.search(m.group(2) or ""):
         return True

@@ -70,10 +70,35 @@ def test_agreeing_second_query_marks_the_answer_checked(monkeypatch):
     assert steps[-1] == "Second query agrees: same result"
 
 
+def _then(*answers):
+    """_answer gives these one after the other: the second query, then the third (an exception is raised)."""
+    left = list(answers)
+
+    def give(*a, **k):
+        x = left.pop(0)
+        if isinstance(x, Exception):
+            raise x
+        return x
+    return give
+
+
+def test_a_third_query_settles_a_disagreement(monkeypatch):
+    second = Answer(plan={"understood": "per person", "sql": "S2"}, sql="S2", result=R(["users"], [[243]]), usage={})
+    third = Answer(plan={"sql": "S3"}, sql="S3", result=R(["n"], [[243]]), usage={})
+    monkeypatch.setattr(agent, "_answer", _then(second, third))
+    monkeypatch.setattr(agent.llm, "open_session", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no judge")))
+    steps = []
+    out = agent._second_opinion(first_answer([[240]]), "how many users crossed 500 MB yesterday", [], CFG, RANGE,
+                                steps.append, None)
+    assert out.result.rows == [[243]] and out.plan["verification"]["choice"] == "B"
+    assert "third" in out.plan["verification"]["reason"] and "Writing a third query to settle it" in steps
+
+
 def test_disagreement_is_judged_and_reported(monkeypatch):
-    monkeypatch.setattr(agent, "_answer", lambda *a, **k: Answer(
-        plan={"understood": "per person", "sql": "SELECT count() FROM (SELECT ... HAVING ...)"}, sql="S2",
-        result=R(["users"], [[243]]), usage={}))
+    monkeypatch.setattr(agent, "_answer", _then(
+        Answer(plan={"understood": "per person", "sql": "SELECT count() FROM (SELECT ... HAVING ...)"}, sql="S2",
+               result=R(["users"], [[243]]), usage={}),
+        Answer(plan={"sql": "S3"}, sql="S3", result=R(["n"], [[7]]), usage={})))
 
     class Judge:
         def send(self):
@@ -94,8 +119,8 @@ def test_disagreement_is_judged_and_reported(monkeypatch):
 
 
 def test_undecided_judge_keeps_the_first_and_warns(monkeypatch):
-    monkeypatch.setattr(agent, "_answer", lambda *a, **k: Answer(plan={"sql": "S2"}, sql="S2",
-                                                                 result=R(["users"], [[1]]), usage={}))
+    monkeypatch.setattr(agent, "_answer", _then(Answer(plan={"sql": "S2"}, sql="S2", result=R(["users"], [[1]]), usage={}),
+                                                agent.AgentError("the third failed")))
 
     class Silent:
         def send(self):

@@ -190,3 +190,20 @@ def test_every_example_of_the_guide_is_a_valid_query():
     for title, sql in found:
         full = shorthand.expand(" ".join(sql.split()))
         sql_guard.check(agent.expand_macros(full) or full)
+
+
+
+def test_calls_of_an_app():
+    assert shorthand.expand("APP('whatsapp calls')") == "app_label IN ('WhatsApp_VoIP')"
+    assert shorthand.expand("APP('whatsapp_calls')") == "app_label IN ('WhatsApp_VoIP')"
+    from ipdr import agent
+    sql = shorthand.expand("SELECT USERS AS users FROM records WHERE DAYS('2026-11-09') AND APP('whatsapp')")
+    assert "app_label IN ('WhatsApp_VoIP')" in agent.fix_call_labels("how many people made whatsapp calls yesterday", sql)
+    assert agent.fix_call_labels("how many people used whatsapp yesterday", sql) is None
+
+
+def test_two_days_joined_with_or():
+    sql = shorthand.expand("SELECT DAY AS day, USERS AS users FROM records WHERE (DAYS('2026-11-08') OR DAYS('2026-11-09')) "
+                           "AND IN_CITY('Karachi') AND APP('tiktok') GROUP BY day ORDER BY day")
+    assert "'2026-11-08 00:00:00', 'Asia/Karachi') AND start_time < toUnixTimestamp('2026-11-10 00:00:00'" in sql
+    sql_guard.check(sql)

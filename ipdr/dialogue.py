@@ -112,6 +112,15 @@ QUESTION: List the 5 users nearest to the user "acct99887766", with their addres
 Average data per user in Gujrat on 6 Nov 2026 / you forgot the connections ->
 ROWS: none
 QUESTION: Average data and average connections per user in Gujrat on 6 Nov 2026
+Top 10 areas in Kasur on 2 Nov 2026 by connections, for Zong users / and the total for everything with the same filters? ->
+ROWS: none
+QUESTION: Total number of connections in Kasur on 2 Nov 2026 for Zong users (one number, all areas together)
+Top 10 apps in Kasur on 2 Nov 2026 by data volume / only the blocked connections ->
+ROWS: none
+QUESTION: Top 10 apps in Kasur on 2 Nov 2026 by data volume, counting only blocked connections
+Blocked connections for Imo in Kasur on 2 Nov 2026 / now the number of connections ->
+ROWS: none
+QUESTION: Number of connections (all, not only blocked) for Imo in Kasur on 2 Nov 2026
 
 Reply to TASK: RESTATE with exactly the two lines ROWS and QUESTION, in English.\
 """
@@ -241,10 +250,13 @@ def own_period(typed: str, complete: str, data_range: dict) -> str:
     if not found or found[0].startswith("no period"):
         return complete
     _, start, end = found
-    if agent.question_period(complete, data_range) == found:
+    written = written_dates(complete, end.year)
+    if agent.question_period(complete, data_range) == found and (written is None or tuple(written) == (start, end)):
         return complete
+    # "from 5 November yesterday": the old dates stay next to the new word (2026-12-03: answered for 8 Nov).
     when = f"{'on' if start == end else 'from'} {agent._fmt_period(start, end)}"
-    text = agent._RELATIVE_PERIOD.sub(" ", agent._MONTH_PHRASE.sub(" ", agent._DATE_PHRASE.sub(" ", complete)))
+    text = _RANGE.sub(" ", complete)  # "from 2 to 6 November" as a whole, not "6 November" alone
+    text = agent._RELATIVE_PERIOD.sub(" ", agent._MONTH_PHRASE.sub(" ", agent._DATE_PHRASE.sub(" ", text)))
     end_mark = "?" if complete.rstrip().endswith("?") else ""
     return f"{' '.join(text.split()).rstrip(' ?.,')} {when}{end_mark}"
 
@@ -287,20 +299,229 @@ def one_place(typed: str, complete: str) -> str:
     return " ".join(joined.sub(lambda m: (m.group(1) or "") + new[0], complete).split())
 
 
-def carried_period(complete: str, turns: list[dict], data_range: dict) -> str:
+_HOUR_SERIES = re.compile(r"(?i)(?:,\s*)?(?:(?:broken|break(?:ing)?\s+it)\s+down\s+)?\b(?:per|by|each|every|for each)\s+hour"
+                          r"(?:\s+of\s+the\s+day)?\b|\bhourly\b|\bhour[- ]wise\b")
+_DAY_SERIES = re.compile(r"(?i)(?:,\s*)?(?:(?:broken|break(?:ing)?\s+it)\s+down\s+)?\b(?:per|by|each|every|for each)\s+(?:day|date)\b"
+                         r"(?!\s+of)|\bdaily\b|\bday[- ]wise\b|\bday by day\b")
+
+
+def one_series(typed: str, complete: str) -> str:
+    """"per day please" after a per-hour answer: per day INSTEAD of per hour. 2026-12-02: restated as "per hour of the
+    day ..., per day" and answered day x hour for ten turns."""
+    hour, day = bool(_HOUR_SERIES.search(typed or "")), bool(_DAY_SERIES.search(typed or ""))
+    if hour == day:
+        return complete
+    old = _DAY_SERIES if hour else _HOUR_SERIES
+    if not old.search(complete) or not (_HOUR_SERIES if hour else _DAY_SERIES).search(complete):
+        return complete
+    return " ".join(old.sub(" ", complete).replace(" ,", ",").split())
+
+
+_KEEP_ALL_PLACES = re.compile(r"(?i)\b(whole country|all of pakistan|all pakistan|everywhere|nationwide|country ?wide|all cities|"
+                              r"every city|remove the city|without the city|any city)\b")
+_KEEP_ALL_APPS = re.compile(r"(?i)\b(all apps|every app|any app|remove the app|without the app|all traffic|all applications)\b")
+_KEEP_ALL_ISPS = re.compile(r"(?i)\b(all isps|every isp|any isp|all networks|all operators|remove the isp|without the isp)\b")
+# A clock window ("between 18:00 and 22:00", "from 0 to 6 o'clock", "from 9 am to 5 pm"), never dates ("from 3 to 9 Nov").
+_WINDOW = re.compile(r"(?i)\b(?:from|between)\s+\d{1,2}(?::\d\d)?\s*(?:am|pm)?\s*(?:to|and|-)\s*"
+                     r"\d{1,2}(?::\d\d(?:\s*(?:am|pm))?|\s*(?:am|pm|o'?clock))")
+_WHOLE_DAY = re.compile(r"(?i)\b(whole day|all day|full day|entire day|remove the (time|hour)|any time|all hours)\b")
+
+
+def kept_filters(typed: str, complete: str, last: str) -> str:
+    """A follow-up keeps what it does not change. 2026-12-02: "now for all of pakistan" dropped "only on PTCL";
+    "break it down per hour" dropped "from 0 to 6 o'clock". The lost part is put back."""
+    from . import concepts
+
+    if not last or last == "none" or _POINTS_BACK.search(typed or ""):
+        return complete
+    # A complete new question ("top 3 websites in karachi on 5 november by data usage") takes nothing over
+    # (2026-12-03: it got the last chat's Netflix and Zong).
+    if len((typed or "").split()) >= 6 and not _REFERS.search(typed):
+        return complete
+    # About certain people or their details: the earlier app or ISP picked them, it does not limit the details.
+    if named_people(complete) or re.search(r"(?i)\b(address\w*|imei|imsi|ip|coordinates|location|near\w*|phone|handset|"
+                                           r"device|who|which of them|them|they|their|this user|that user)\b", typed or ""):
+        return complete
+    t, c, add = typed or "", complete, []
+    apps_now, apps_typed = concepts.apps_in(c), concepts.apps_in(t)
+    if not apps_typed and not _KEEP_ALL_APPS.search(t) and not re.search(r"(?i)\b(apps|applications)\b", c + " " + t):
+        add += [f"for {a}" for a in concepts.apps_in(last) if a not in apps_now and a.lower() not in c.lower()]
+    isps_now = {i["name"] for i in concepts.isps_in(c)}
+    if not concepts.isps_in(t) and not _KEEP_ALL_ISPS.search(t) and not re.search(r"(?i)\b(isps?|operators|networks)\b", c + " " + t):
+        add += [f"on {i['name']}" for i in concepts.isps_in(last) if i["name"] not in isps_now]
+    w = _WINDOW.search(last)
+    if w and not _WINDOW.search(c) and not _WINDOW.search(t) and not _WHOLE_DAY.search(t) and not re.search(r"\d:\d\d|o'?clock", t):
+        add.append(w.group(0).strip())
+    if (re.search(r"(?i)\bblocked\b", last) and not re.search(r"(?i)\bblock", c + " " + t)
+            and not re.search(r"(?i)\b(connections?|users?|people|data|volume|upload\w*|download\w*)\b", t)):
+        add.append("only blocked connections")
+    if not add:
+        return complete
+    mark = "?" if complete.rstrip().endswith("?") else ""
+    return f"{complete.rstrip(' ?.')}, {', '.join(add)}{mark}"
+
+
+# "my first question", never "the first one" (a row of the last answer; 2026-12-03 c15d jumped back a whole topic).
+_REFERS = re.compile(r"(?i)\b(same|that|this|these|those|them|it|its|instead|too|also|only|again|now|filters?|above|"
+                     r"previous|last one|there|then|but|just|add|include|remove|keep|break|per|one|ones|first|second|"
+                     r"third|fourth|fifth|row|him|her|his)\b")
+
+_FIRST = re.compile(r"(?i)\b(first|original|initial|very first|starting)\s+(question|query)\b")
+
+
+def first_question(turns: list[dict]) -> str | None:
+    """The first answered question of the chat, for "go back to my first question"."""
+    for m in turns:
+        d = m.get("data") or {}
+        if m.get("role") == "assistant" and m.get("kind") == "result" and (d.get("understood") or d.get("title")):
+            return _short(d.get("understood") or d.get("title"), 300)
+    return None
+
+
+def one_app(typed: str, complete: str) -> str:
+    """"and whatsapp?" after a Facebook question asks for WhatsApp instead. 2026-12-02: restated as "for Facebook and
+    WhatsApp" and both were counted together. Only compare, both, also ... keep the two."""
+    from . import concepts
+
+    if not _INSTEAD.search(typed) or _TOGETHER.search(typed):
+        return complete
+    new, all_ = concepts.apps_in(typed), concepts.apps_in(complete)
+    old = [a for a in all_ if a not in new]
+    if len(new) != 1 or len(old) != 1 or new[0] not in all_:
+        return complete
+    n, o = re.escape(new[0]), re.escape(old[0])
+    joined = re.compile(rf"(?i)\b(?:{o}\s*(?:,|and|&|or|\+|,\s*and)\s*{n}|{n}\s*(?:,|and|&|or|\+|,\s*and)\s*{o})\b")
+    out = joined.sub(lambda m: m.group(0)[-len(new[0]):] if m.group(0).lower().endswith(new[0]) else m.group(0)[:len(new[0])],
+                     complete)
+    return " ".join(out.split())
+
+
+def one_isp(typed: str, complete: str) -> str:
+    """"and for stormfiber?" after a Nayatel question asks for StormFiber instead. 2026-12-03: restated as "Nayatel and
+    StormFiber users" and counted together."""
+    from . import concepts
+
+    if not _INSTEAD.search(typed) or _TOGETHER.search(typed):
+        return complete
+    new = [i["name"] for i in concepts.isps_in(typed)]
+    have = [i for i in concepts.isps_in(complete)]
+    old = [i for i in have if i["name"] not in new]
+    if len(new) != 1 or len(old) != 1 or new[0] not in [i["name"] for i in have]:
+        return complete
+    words = sorted({w for w in old[0]["words"]} | {old[0]["name"].lower()}, key=len, reverse=True)
+    o = "|".join(re.escape(w) for w in words)
+    n = re.escape(new[0])
+    joined = re.compile(rf"(?i)\b(?:(?:{o})\s*(?:,|and|&|or|\+|,\s*and)\s*({n})|({n})\s*(?:,|and|&|or|\+|,\s*and)\s*(?:{o}))\b")
+    return " ".join(joined.sub(lambda m: m.group(1) or m.group(2), complete).split())
+
+
+# A message points at rows of the last answer only with words like these; otherwise "sort by data" or "only the
+# blocked connections" is about everything again (2026-12-03: both were limited to the 3 people listed).
+_POINTER = re.compile(r"(?i)\b(them|they|their|he|she|him|her|his|each of|the above|"
+                      r"(these|those)(?!\s+(filters?|dates?|days?|settings|conditions|same|periods?|hours?))|"
+                      r"(this|that)\s+(one|user|person|subscriber|number|id|app|city|isp|website|site|area|port|account)|"
+                      r"(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|top|1st|2nd|3rd|\d+th)\s+"
+                      r"(one|ones|user|users|person|people|subscriber|subscribers|row|rows|app|apps|city|cities|isp|isps|"
+                      r"website|websites|site|sites|area|areas|category|port|item|entry)|number\s+\d+|#\s*\d+|"
+                      r"inme|unme|in mein|is ka|is ki|us ka|us ki)\b")
+_ORDINALS = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5,
+             "5th": 5, "sixth": 6, "6th": 6, "seventh": 7, "7th": 7, "eighth": 8, "8th": 8, "ninth": 9, "9th": 9,
+             "tenth": 10, "10th": 10}
+
+
+_KIND_NAMES = {"app_label": "app", "client_asn": "ISP", "requested_server": "website", "client_location": "city",
+               "server_port": "port", "app_category": "category", "server_asn": "server owner"}
+
+
+def ordinal_pick(typed: str) -> int | None:
+    """'the first one', 'the 3rd user' -> the row number; not 'my first question'."""
+    m = re.search(r"(?i)\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|[4-9]th|10th)\s+"
+                  r"(one|user|person|subscriber|row|app|city|isp|website|site|area|category|port|item|entry)\b", typed or "")
+    return _ORDINALS.get(m.group(1).lower()) if m else None
+
+
+_COMPARE = re.compile(r"(?i)\b(compare[sd]?|comparison|vs\.?|versus|both|side by side|against)\b")
+
+
+def both_places(typed: str, complete: str, last: str) -> str:
+    """"how does islamabad compare?" after a Quetta question asks for Quetta AND Islamabad. 2026-12-02: the AI
+    restated it as Islamabad alone, three times in one chat."""
+    from . import concepts
+
+    if not _COMPARE.search(typed or ""):
+        return complete
+    new, now, before = concepts.cities_in(typed), concepts.cities_in(complete), concepts.cities_in(last or "")
+    old = [c for c in before if c not in new]
+    if len(new) != 1 or len(old) != 1 or new[0] not in now:
+        return complete
+    mark = "?" if complete.rstrip().endswith("?") else ""
+    if old[0] in now:
+        # Both there, but "compare" asks for each one, not their sum (2026-12-03: one total of Quetta + Faisalabad).
+        if re.search(r"(?i)separately|each city|per city|side by side|by city", complete):
+            return complete
+        return f"{complete.rstrip(' ?.')}, each city separately{mark}"
+    n = re.escape(new[0])
+    m = re.search(rf"(?i)\b(in|from|of|for)\s+{n}\b", complete) or re.search(rf"(?i)\b{n}\b", complete)
+    pair = f"{old[0]} and {new[0]}"
+    out = complete[:m.start()] + (f"{m.group(1)} {pair}" if m.lastindex else pair) + complete[m.end():]
+    mark = "?" if out.rstrip().endswith("?") else ""
+    return f"{out.rstrip(' ?.')}, each city separately{mark}"
+
+
+def carried_period(complete: str, turns: list[dict], data_range: dict, typed: str = "") -> str:
     """A question without a period keeps the dates of the last answer (the AI often leaves them out)."""
     from . import agent
 
     found = agent.question_period(complete, data_range)
-    if found is None or not found[0].startswith("no period"):
-        return complete
     last = next((m for m in reversed(turns) if m.get("role") == "assistant" and m.get("kind") == "result"), None)
     span = agent.sql_period(((last or {}).get("data") or {}).get("sql") or "")
     if not span:
         return complete
     mark = "?" if complete.rstrip().endswith("?") else ""
     when = f"{'on' if span[0] == span[1] else 'from'} {agent._fmt_period(*span)}"
+    if found is None or not found[0].startswith("no period"):
+        written = written_dates(complete, span[1].year)
+        if (typed and written and tuple(written) != tuple(span) and not _POINTS_BACK.search(typed)
+                and not _OWN_DATES.search(typed) and agent.question_period(typed, data_range) is None):
+            # The message names no dates, yet the AI wrote others: "make it top 3" came back as "from 3 to 9
+            # November" (2026-12-02). The last answer's dates stay.
+            text = _RANGE.sub(" ", complete)
+            text = agent._RELATIVE_PERIOD.sub(" ", agent._MONTH_PHRASE.sub(" ", agent._DATE_PHRASE.sub(" ", text)))
+            return f"{' '.join(text.split()).rstrip(' ?.,')} {when}{mark}"
+        return complete
     return f"{complete.rstrip(' ?.,')} {when}{mark}"
+
+
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+# "from 3 to 9 November 2026", "3-9 Nov": two days of one month.
+_RANGE = re.compile(rf"\s*\b(?:from|between)?\s*(\d{{1,2}})(?:st|nd|rd|th)?\s*(?:to|-|–|and|till|until|through)\s*"
+                    rf"(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MON}(?:,?\s+(20\d\d))?", re.I)
+
+
+def written_dates(text: str, year: int):
+    """The (first, last) day written in a text with real dates, or None: '3 to 9 November 2026', '20 October',
+    '3 Nov to 9 Nov 2026'."""
+    from datetime import date
+    from . import agent
+
+    m = _RANGE.search(text or "")
+    try:
+        if m:
+            mon = agent._MONTHS[m.group(3).lower()[:3]]
+            y = int(m.group(4)) if m.group(4) else year
+            return date(y, mon, int(m.group(1))), date(y, mon, int(m.group(2)))
+        days = [agent._parse_date(d.group(0), year) for d in re.finditer(agent._ONE_DATE, text or "", re.I)]
+        days = [d for d in days if d]
+        if days:
+            return min(days), max(days)
+    except (ValueError, KeyError):
+        return None
+    return None
+
+
+_POINTS_BACK = re.compile(r"(?i)\b(back|earlier|previous|original|before|initial)\b|\bfirst\s+(question|query)\b")
+_OWN_DATES = re.compile(r"(?i)\d{1,2}\s*(st|nd|rd|th)?\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|"
+                        r"\b(day|week|month|today|yesterday|kal|parso|hafta|mahina|date|period|time)\b")
 
 
 _SHORT_SYSTEM = ("You read conversations in a telecom data analysis tool and restate a person's newest message as one "
@@ -316,7 +537,7 @@ def read(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, sys
         return Talk(question=question, asked=question)
     short = lean.enabled(cfg)
     user = "\n".join([*context.context_block(data_range), "<conversation>", *conversation(turns), "</conversation>",
-                      *([] if short and system else [RULES]), f"LAST QUESTION: {last_question(turns)}",
+                      *([] if short and system else [RULES]), f"LAST QUESTION: {(_FIRST.search(question) and first_question(turns)) or last_question(turns)}",
                       f"NEW MESSAGE: {question}", "TASK: RESTATE"])
     if short:
         user = shorthand.compress(user)
@@ -336,7 +557,11 @@ def read(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, sys
     if not got:
         return plain
     complete, rows, related = got
-    complete = carried_period(own_period(question, one_place(question, complete), data_range), turns, data_range)
+    complete = one_isp(question, one_app(question, one_place(question, complete)))
+    complete = both_places(question, one_series(question, complete), last_question(turns))
+    if related:
+        complete = kept_filters(question, complete, last_question(turns))
+    complete = carried_period(own_period(question, complete, data_range), turns, data_range, question)
     refs = []
     last = next((m for m in reversed(turns) if m.get("role") == "assistant" and m.get("kind") == "result"), None)
     if last and related:
@@ -344,6 +569,11 @@ def read(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, sys
         picked = picked_rows(rows, total)
         if picked is None and _THEM.search(question):
             picked = picked_rows("all", total)
+        n = ordinal_pick(question)
+        if n is not None and n <= total:
+            picked = [n - 1]  # "the first one" is row 1, whatever the AI's ROWS line says
+        elif picked is not None and not (_POINTER.search(question) or _THEM.search(question)):
+            picked = None
         if picked is not None:
             refs = same_people(context.row_references(last, picked, question), question, complete)
             if refs and refs[0]["column"] == "subscriber_id" and len(refs[0]["values"]) <= 3 and not any(
@@ -351,5 +581,13 @@ def read(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict, sys
                 # Named, so the person reading "Understood as" sees who is meant, and the checks hold the query to it.
                 mark = "?" if complete.rstrip().endswith("?") else ""
                 complete = f"{complete.rstrip(' ?.')} (subscriber {', '.join(refs[0]['values'])}){mark}"
+            elif refs and refs[0]["column"] in _KIND_NAMES and len(refs[0]["values"]) <= 3 and not any(
+                    v.lower() in complete.lower() for v in refs[0]["values"]):
+                # "the third one" of an app list became "the third user" (2026-12-03): the row is named.
+                kind = _KIND_NAMES[refs[0]["column"]]
+                complete = re.sub(r"(?i)\b(user|subscriber|person)(s?)\s+of\s+the\s+last\s+answer", rf"{kind}\2 of the last answer",
+                                  complete)
+                mark = "?" if complete.rstrip().endswith("?") else ""
+                complete = f"{complete.rstrip(' ?.')} ({kind} {', '.join(refs[0]['values'])}){mark}"
     return Talk(question=complete, asked=question, turns=turns if related else [], refs=refs, related=related,
                 timing={**(getattr(session, "timing", None) or {}), **turn.usage})
