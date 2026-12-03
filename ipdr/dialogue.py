@@ -312,8 +312,12 @@ def one_series(typed: str, complete: str) -> str:
     if hour == day:
         return complete
     old = _DAY_SERIES if hour else _HOUR_SERIES
-    if not old.search(complete) or not (_HOUR_SERIES if hour else _DAY_SERIES).search(complete):
+    if not old.search(complete):
         return complete
+    if not (_HOUR_SERIES if hour else _DAY_SERIES).search(complete):
+        # The AI kept the old breakdown and never wrote the new one (2026-12-03: "break it down per day" stayed per
+        # hour for five turns): the old one is swapped for the one asked.
+        return " ".join(old.sub(", per hour of the day" if hour else ", per day", complete, count=1).replace(" ,", ",").split())
     return " ".join(old.sub(" ", complete).replace(" ,", ",").split())
 
 

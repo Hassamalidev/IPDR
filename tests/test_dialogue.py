@@ -1008,3 +1008,23 @@ def test_relative_period_removes_the_old_dates():
     dr = {"first": "2026-10-11 09:41:00", "last": "2026-11-10 09:40:59", "last_full_day": "2026-11-09"}
     got = dialogue.own_period("yesterday instead", "Top 10 WhatsApp users in Islamabad from 5 November yesterday by data.", dr)
     assert "5 November" not in got and "9 Nov" in got
+
+
+def test_new_breakdown_swaps_the_old_one():
+    got = dialogue.one_series("break it down per day", "Download in Hyderabad on 20 October, per hour of the day?")
+    assert "hour" not in got and "per day" in got
+
+
+def test_sql_takes_the_written_dates():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT CITY AS city FROM records WHERE DAYS('2026-11-08') GROUP BY city")
+    assert "DAYS('2026-11-09')" in shorthand.compress(agent.fix_written_dates("Top 5 cities by upload on 9 Nov 2026", sql))
+    assert agent.fix_written_dates("top cities since 1 November", sql) is None
+    assert agent.fix_written_dates("upload on 9 Nov compared with the day before", sql) is None
+
+
+def test_per_day_answered_per_hour_is_swapped():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT HOUR AS hour_of_day, count() AS c FROM records WHERE DAYS('2026-10-20') GROUP BY hour_of_day ORDER BY hour_of_day")
+    new = shorthand.compress(agent.fix_extra_series("connections in Hyderabad on 20 October, per day", sql))
+    assert new.startswith("SELECT DAY AS day") and "GROUP BY day ORDER BY day" in new

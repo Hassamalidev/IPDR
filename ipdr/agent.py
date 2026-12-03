@@ -1684,6 +1684,7 @@ def code_fixes(question: str, q_scope: str, sql: str, turns: list[dict] | None =
             ("Searching the people around that person", lambda s: fix_near_excludes_the_person(f"{question} {typed}", s)),
             ("Counting by hour of the day, all apps together", lambda s: fix_hours_of_activity(question, s)),
             ("", fix_family_names_in_filter),
+            ("Using the dates the question names", lambda s: fix_written_dates(question, s)),
             ("Ending the hour window where the question ends it", lambda s: fix_hour_window_end(f"{question} {typed}", s)),
             ("", fix_site_ranking), ("", fix_group_by_measure), ("Counting them instead of listing them", fix_count_per_person),
             ("Counting people, not connections", lambda s: fix_people_counted_as_rows(question, s)),
@@ -4356,6 +4357,28 @@ def fix_family_names_in_filter(sql: str) -> str | None:
     return new if new != s else None
 
 
+def fix_written_dates(question: str, sql: str) -> str | None:
+    """The question says 'on 9 Nov 2026' and the SQL reads 8 Nov (2026-12-03, after 'yesterday instead'): the
+    period check only knew words like 'yesterday', so written dates went unchecked. The SQL takes the written dates
+    when the question has one period and the SQL one DAYS(...)."""
+    q = question or ""
+    if re.search(r"(?i)\b(compar\w*|vs\.?|versus|before|previous|prior|earlier|change|growth|against|and the week|"
+                 r"each of|separately|since|after|onwards?|until|till|up to|upto|through|starting|beginning|week of|"
+                 r"first|last \d+|past \d+)\b", q):
+        return None
+    c = shorthand.compress(sql or "")
+    days = re.findall(r"DAYS\('(\d{4}-\d\d-\d\d)'(?:,\s*'(\d{4}-\d\d-\d\d)')?\)", c)
+    if len(days) != 1 or len(re.findall(r"\d{4}-\d\d-\d\d", c)) != len([d for d in days[0] if d]):
+        return None
+    from datetime import date
+    have = (date.fromisoformat(days[0][0]), date.fromisoformat(days[0][1] or days[0][0]))
+    want = dialogue.written_dates(q, have[1].year)
+    if not want or tuple(want) == have or want[0] > want[1]:
+        return None
+    new = f"DAYS('{want[0].isoformat()}')" if want[0] == want[1] else f"DAYS('{want[0].isoformat()}', '{want[1].isoformat()}')"
+    return shorthand.expand(re.sub(r"DAYS\('\d{4}-\d\d-\d\d'(?:,\s*'\d{4}-\d\d-\d\d')?\)", new, c, count=1))
+
+
 def fix_sum_over_groups(question: str, sql: str) -> str | None:
     """'Quetta and Faisalabad, each city separately' answered as SELECT sum(x) FROM (... GROUP BY city): one total of
     both (2026-12-03). The grouped rows are the answer."""
@@ -4391,8 +4414,22 @@ def fix_extra_series(question: str, sql: str) -> str | None:
     if not at or "GROUP BY" not in at or "SELECT" not in at:
         return None
     drop = "DAY" if hour else "HOUR"
-    m = re.search(rf"(?<![\w(]){drop}\s+AS\s+(\w+)\s*,\s*", c[at["SELECT"][1]:at["FROM"][0]])
-    keep = re.search(rf"(?<![\w(]){'HOUR' if hour else 'DAY'}\s+AS\s+\w+", c[at["SELECT"][1]:at["FROM"][0]])
+    want = "HOUR" if hour else "DAY"
+    head_txt = c[at["SELECT"][1]:at["FROM"][0]]
+    m = re.search(rf"(?<![\w(]){drop}\s+AS\s+(\w+)\s*,\s*", head_txt)
+    keep = re.search(rf"(?<![\w(]){want}\s+AS\s+\w+", head_txt)
+    only = re.search(rf"(?<![\w(]){drop}\s+AS\s+(\w+)", head_txt)
+    if only and not keep:
+        # Grouped only by the other one ('per day' answered per hour, 2026-12-03): swap it, alias included.
+        old_alias = only.group(1)
+        alias = "hour_of_day" if hour else "day"
+        group = c[at["GROUP BY"][1]:].split("ORDER BY")[0].split("LIMIT")[0]
+        if [g.strip() for g in group.split(",")] not in ([old_alias], [drop]):
+            return None
+        new = c[:at["SELECT"][1]] + head_txt.replace(only.group(0), f"{want} AS {alias}", 1) + c[at["FROM"][0]:]
+        new = re.sub(rf"(?i)(GROUP BY|ORDER BY)(\s+){old_alias}\b", rf"\1\2{alias}", new)
+        out = shorthand.expand(new)
+        return out if out != sql else None
     if not m or not keep:
         return None
     alias = m.group(1)
