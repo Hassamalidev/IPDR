@@ -1028,3 +1028,51 @@ def test_per_day_answered_per_hour_is_swapped():
     sql = shorthand.expand("SELECT HOUR AS hour_of_day, count() AS c FROM records WHERE DAYS('2026-10-20') GROUP BY hour_of_day ORDER BY hour_of_day")
     new = shorthand.compress(agent.fix_extra_series("connections in Hyderabad on 20 October, per day", sql))
     assert new.startswith("SELECT DAY AS day") and "GROUP BY day ORDER BY day" in new
+
+
+def test_and_x_drops_the_unnamed_app_from_the_or():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT AREA AS area, USERS AS users FROM records WHERE DAYS('2026-11-09') AND "
+                           "(APP('netflix') OR APP('snapchat')) GROUP BY area ORDER BY users DESC LIMIT 10")
+    got = shorthand.compress(agent.fix_unnamed_app_in_or("Top 10 areas by people for Snapchat", "and snapchat?", sql))
+    assert "APP('snapchat')" in got and "netflix" not in got
+    assert agent.fix_unnamed_app_in_or("users of netflix or snapchat", "", sql) is None
+    assert "both" not in dialogue.one_app("and snapchat?", "Top areas by people, considering both Snapchat traffic.")
+
+
+def test_shown_column_is_the_measure_named_after_by():
+    from ipdr import shorthand
+    sql = shorthand.expand("SELECT app_category AS category, sum(s2c_byte_num) AS download_volume, count() AS connections "
+                           "FROM records WHERE DAYS('2026-11-09') GROUP BY category ORDER BY sum(BYTES) DESC LIMIT 3")
+    got = agent.fix_shown_named_measure("Top 3 app categories in Multan by data volume", sql)
+    assert "AS data_gb" in got and "download_volume" not in got
+    assert agent.fix_shown_named_measure("Top 3 categories by data volume with the download", sql) is None
+
+
+def test_per_day_after_one_total_adds_no_other_grouping():
+    from ipdr import shorthand
+    old = shorthand.expand("SELECT count() AS connections FROM records WHERE DAYS('2026-10-20') AND block_type > 0")
+    new = shorthand.expand("SELECT server_asn AS server_owner, DAY AS day, count() AS connections FROM records WHERE "
+                           "DAYS('2026-10-20') AND block_type > 0 GROUP BY server_owner, day ORDER BY day, count() DESC")
+    turns = [{"role": "assistant", "kind": "result", "data": {"sql": old}}]
+    got = shorthand.compress(agent.fix_series_keeps_shape("break it down per day", new, turns))
+    assert "server" not in got and "GROUP BY day" in got
+    assert agent.fix_series_keeps_shape("top apps per day", new, turns) is None
+
+
+def test_share_of_all_data_keeps_the_last_dates():
+    dr = {"first": "2026-10-11 09:41:00", "last": "2026-11-10 09:40:59", "last_full_day": "2026-11-09"}
+    sql = ("SELECT 1 FROM t WHERE start_time >= toUnixTimestamp('2026-11-02 00:00:00', 'Asia/Karachi') AND "
+           "start_time < toUnixTimestamp('2026-11-07 00:00:00', 'Asia/Karachi')")
+    turns = [{"role": "assistant", "kind": "result", "data": {"sql": sql}}]
+    got = dialogue.carried_period("What share of all data in Islamabad is the Snapchat download?", turns, dr,
+                                  "what share of all data in islamabad is that")
+    assert "2 Nov to 6 Nov" in got
+    assert "Nov" not in dialogue.carried_period("Total download over all time?", turns, dr, "what about all time")
+
+
+def test_own_place_and_dates_make_a_new_question():
+    got = dialogue.kept_filters("number of connections per hour of the day in karachi from 2 to 6 november",
+                                "Number of connections per hour of the day in Karachi from 2 to 6 November 2026",
+                                "How many blocked connections in Sialkot for Snapchat from 2 to 6 November")
+    assert "snapchat" not in got.lower() and "blocked" not in got

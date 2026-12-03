@@ -1675,10 +1675,13 @@ def code_fixes(question: str, q_scope: str, sql: str, turns: list[dict] | None =
             ("Counting all traffic of each category", lambda s: fix_background_outside_app_ranking(question, s)),
             ("Counting the groups that qualify", fix_count_of_groups),
             ("Measuring only the app asked about", lambda s: fix_pinned_people_app(question, typed, s)),
+            ("Measuring only the app asked about", lambda s: fix_unnamed_app_in_or(question, typed, s)),
             ("Showing the measure the rows are sorted by", fix_show_sort_direction),
+            ("The same total, broken down by time only", lambda s: fix_series_keeps_shape(typed, s, turns)),
             ("", fix_stale_empty_filter),
             ("Breaking it down only the way the question asks", lambda s: fix_extra_series(question, s)),
             ("Ranking by the measure the question names", lambda s: fix_order_by_named_measure(question, s)),
+            ("Showing the measure the question names", lambda s: fix_shown_named_measure(question, s)),
             ("Showing each one separately", lambda s: fix_sum_over_groups(question, s)),
             ("Places are where the people are", lambda s: fix_unasked_server_location(f"{question} {typed}", s)),
             ("Searching the people around that person", lambda s: fix_near_excludes_the_person(f"{question} {typed}", s)),
@@ -4104,6 +4107,27 @@ def fix_pinned_people_app(question: str, typed: str, sql: str) -> str | None:
     return shorthand.expand(c[:m.start()] + f"APP('{keep}')" + c[m.end():])
 
 
+def fix_unnamed_app_in_or(question: str, typed: str, sql: str) -> str | None:
+    """'and snapchat?' after a Netflix answer, restated for Snapchat alone, still queried (APP('netflix') OR
+    APP('snapchat')) (2026-12-03, c15i). An app neither the question nor the message names is dropped from the OR."""
+    c = shorthand.compress(sql or "")
+    m = re.search(r"\(\s*APP\('([^']+)'\)\s+OR\s+APP\('([^']+)'\)\s*\)", c)
+    if not m:
+        return None
+    named = set(concepts.apps_in(f"{question} {typed}"))
+    if not named:
+        return None
+
+    def said(k: str) -> bool:
+        n = re.sub(r"[\s_]+", "", k.lower())
+        return any(a in n or n in a for a in named) or k.lower() in f"{question} {typed}".lower()
+
+    keep = [k for k in (m.group(1), m.group(2)) if said(k)]
+    if len(keep) != 1:
+        return None
+    return shorthand.expand(c[:m.start()] + f"APP('{keep[0]}')" + c[m.end():])
+
+
 def fix_count_of_groups(sql: str) -> str | None:
     """'In how many cities did Spotify have more than 100 users' written as SELECT count(DISTINCT city) ... GROUP BY city
     HAVING ...: one row of 1 per city (2026-12-02). The groups that pass are counted instead."""
@@ -4265,6 +4289,96 @@ def fix_order_by_named_measure(question: str, sql: str) -> str | None:
         return None
     keys[0] = " " + _ORDER_KEY[want]
     return s[:at["ORDER BY"][1]] + ",".join(keys).rstrip() + (" " if end < len(s) else "") + s[end:]
+
+
+_SERIES_ONLY = re.compile(r"(?i)^\s*(?:(?:now|ok|and|please|then)\s+)*(?:break(?:ing)?\s+it\s+down\s+|show\s+it\s+|split\s+it\s+)?"
+                          r"(?:per|by|each|every|for each)\s+(?:day|date|hour)(?:\s+of\s+the\s+day)?(?:\s+please)?\s*[?.!]*\s*$|"
+                          r"^\s*(?:daily|hourly|day[- ]wise|hour[- ]wise)(?:\s+please)?\s*[?.!]*\s*$")
+_TIME_KEY = re.compile(r"\b(DAY|HOUR|LOCAL_TIME|toDate|toHour|toStartOf\w+|toDayOfWeek|start_time)\b")
+
+
+def fix_series_keeps_shape(typed: str, sql: str, turns: list[dict] | None) -> str | None:
+    """'break it down per day' after one total: the same total per day, nothing else. 2026-12-03 (c15i): the total of
+    blocked connections came back per server owner per day."""
+    if not _SERIES_ONLY.search(typed or "") or not turns:
+        return None
+    last = next((m for m in reversed(turns) if m.get("role") == "assistant" and m.get("kind") == "result"), None)
+    old = shorthand.compress(((last or {}).get("data") or {}).get("sql") or "")
+    if not old or len(re.findall(r"(?i)\bSELECT\b", old)) != 1:
+        return None
+    at_old = tune._top_level(old)
+    if not at_old or "GROUP BY" in at_old:
+        return None
+    c = shorthand.compress(sql or "")
+    if len(re.findall(r"(?i)\bSELECT\b", c)) != 1:
+        return None
+    at = tune._top_level(c)
+    if not at or "GROUP BY" not in at or "SELECT" not in at or "FROM" not in at:
+        return None
+    g_end = min([at[k][0] for k in ("HAVING", "ORDER BY", "LIMIT", "SETTINGS") if k in at] or [len(c)])
+    groups = [g.strip() for g in _split_top(c[at["GROUP BY"][1]:g_end])]
+    items = _split_top(c[at["SELECT"][1]:at["FROM"][0]])
+    alias = {}
+    for i in items:
+        m = re.fullmatch(r"(?is)\s*(.*?)\s+AS\s+(\w+)\s*", i)
+        if m:
+            alias[m.group(2).lower()] = m.group(1).strip()
+    drop = [g for g in groups if not _TIME_KEY.search(alias.get(g.lower(), g))]
+    if not drop or len(drop) == len(groups):
+        return None
+    gone = {g.lower() for g in drop} | {alias.get(g.lower(), g).lower() for g in drop}
+    items = [i for i in items if (re.fullmatch(r"(?is)\s*(.*?)(?:\s+AS\s+(\w+))?\s*", i).group(2) or "").lower() not in gone
+             and i.strip().lower() not in gone]
+    keep_groups = [g for g in groups if g not in drop]
+    out = c[:at["SELECT"][1]] + ",".join(i if i.startswith(" ") else " " + i for i in items).rstrip() + " "
+    out += c[at["FROM"][0]:at["GROUP BY"][1]] + " " + ", ".join(keep_groups) + " "
+    rest = c[g_end:]
+    r_at = tune._top_level("SELECT 1 FROM t " + rest)
+    if r_at and "ORDER BY" in r_at:
+        base = "SELECT 1 FROM t " + rest
+        o_end = min([r_at[k][0] for k in ("LIMIT", "SETTINGS") if k in r_at] or [len(base)])
+        keys = [k for k in _split_top(base[r_at["ORDER BY"][1]:o_end])
+                if re.sub(r"(?i)\s+(ASC|DESC)\s*$", "", k.strip()).lower() not in gone]
+        base = base[:r_at["ORDER BY"][1]] + ",".join(keys).rstrip() + (" " if o_end < len(base) else "") + base[o_end:]
+        rest = base[len("SELECT 1 FROM t "):]
+    out += rest
+    # A top-N limit of the old grouping means nothing per day.
+    out = re.sub(r"(?i)\s+LIMIT\s+\d+\s*$", "", out.strip()) if not re.search(r"(?i)\bLIMIT\b", old) else out
+    return shorthand.expand(" ".join(out.split()))
+
+
+_SHOWN_AS = {"volume": ("sum(c2s_byte_num + s2c_byte_num)", "data_gb"), "upload": ("sum(c2s_byte_num)", "upload_gb"),
+             "download": ("sum(s2c_byte_num)", "download_gb")}
+
+
+def fix_shown_named_measure(question: str, sql: str) -> str | None:
+    """'Top 3 app categories by data volume' ranked by all data but showing a download column nobody asked for
+    (2026-12-03, c15i): the column shown is the measure the question names."""
+    q = (question or "").lower()
+    asked = {k for k, rx in _BY_MEASURE if rx.search(q)}
+    if len(asked) != 1:
+        return None
+    want = asked.pop()
+    if want not in _SHOWN_AS:
+        return None
+    s = sql or ""
+    if len(re.findall(r"(?i)\bSELECT\b", s)) != 1:
+        return None
+    at = tune._top_level(s)
+    if not at or "SELECT" not in at or "FROM" not in at:
+        return None
+    items = _split_top(s[at["SELECT"][1]:at["FROM"][0]])
+    kinds = [_key_kind(re.sub(r"(?is)\s+AS\s+\w+\s*$", "", i)) for i in items]
+    if want in kinds:
+        return None
+    other = [n for n, k in enumerate(kinds) if k in _SHOWN_AS and k != want and k not in q
+             and not (k == "volume" and re.search(r"\b(data|volume|usage|gb|mb)\b", q))]
+    if len(other) != 1:
+        return None
+    expr, name = _SHOWN_AS[want]
+    items[other[0]] = f" round({expr} / 1e9, 2) AS {name}"
+    head = ",".join(i if i.startswith((" ", "\n")) else " " + i for i in items).rstrip()
+    return s[:at["SELECT"][1]] + head + "\n" + s[at["FROM"][0]:]
 
 
 _SERVER_PLACE_ASKED = re.compile(r"servers?\s+(located|hosted|based|sitting|placed)|(located|hosted)\s+(in|at|outside)|"

@@ -342,6 +342,11 @@ def kept_filters(typed: str, complete: str, last: str) -> str:
     # (2026-12-03: it got the last chat's Netflix and Zong).
     if len((typed or "").split()) >= 6 and not _REFERS.search(typed):
         return complete
+    # Its own place and its own dates make it a new question too ("connections per hour of the day in karachi from
+    # 2 to 6 november" took the last chat's Snapchat, 2026-12-03 c15i), unless it says "same"/"these filters".
+    if (len((typed or "").split()) >= 6 and concepts.cities_in(typed) and _OWN_DATES.search(typed)
+            and not re.search(r"(?i)\b(same|these|those|filters?|also|too|again|that|it)\b", typed)):
+        return complete
     # About certain people or their details: the earlier app or ISP picked them, it does not limit the details.
     if named_people(complete) or re.search(r"(?i)\b(address\w*|imei|imsi|ip|coordinates|location|near\w*|phone|handset|"
                                            r"device|who|which of them|them|they|their|this user|that user)\b", typed or ""):
@@ -367,7 +372,7 @@ def kept_filters(typed: str, complete: str, last: str) -> str:
 
 # "my first question", never "the first one" (a row of the last answer; 2026-12-03 c15d jumped back a whole topic).
 _REFERS = re.compile(r"(?i)\b(same|that|this|these|those|them|it|its|instead|too|also|only|again|now|filters?|above|"
-                     r"previous|last one|there|then|but|just|add|include|remove|keep|break|per|one|ones|first|second|"
+                     r"previous|last one|there|then|but|just|add|include|remove|keep|break|one|ones|first|second|"
                      r"third|fourth|fifth|row|him|her|his)\b")
 
 _FIRST = re.compile(r"(?i)\b(first|original|initial|very first|starting)\s+(question|query)\b")
@@ -390,6 +395,9 @@ def one_app(typed: str, complete: str) -> str:
     if not _INSTEAD.search(typed) or _TOGETHER.search(typed):
         return complete
     new, all_ = concepts.apps_in(typed), concepts.apps_in(complete)
+    if len(new) == 1:
+        # "considering both Snapchat traffic" for "and snapchat?" (2026-12-03 c15i): "both" was the AI's word.
+        complete = " ".join(re.sub(rf"(?i)\b(both|also|as well as)\s+(?=(?:the\s+)?{re.escape(new[0])})", "", complete).split())
     old = [a for a in all_ if a not in new]
     if len(new) != 1 or len(old) != 1 or new[0] not in all_:
         return complete
@@ -492,6 +500,14 @@ def carried_period(complete: str, turns: list[dict], data_range: dict, typed: st
             text = _RANGE.sub(" ", complete)
             text = agent._RELATIVE_PERIOD.sub(" ", agent._MONTH_PHRASE.sub(" ", agent._DATE_PHRASE.sub(" ", text)))
             return f"{' '.join(text.split()).rstrip(' ?.,')} {when}{mark}"
+        if (typed and found and not written and (found[1], found[2]) != tuple(span) and not _POINTS_BACK.search(typed)
+                and not _OWN_DATES.search(typed)
+                and (agent.question_period(re.sub(r"(?i)\ball\s+(the\s+)?data\s+(in|of|on|for|from|through)\b", "traffic",
+                                                  typed), data_range) or ("no period",))[0].startswith("no period")):
+            # "what share of all data in islamabad is that": "all data" is all traffic there, not all dates
+            # (2026-12-03: the share was taken over the whole month instead of 2 to 6 November).
+            text = re.sub(r"(?i)\ball\s+(the\s+)?data\s+(in|of|on|for|from|through)\b", r"all traffic \2", complete)
+            return f"{text.rstrip(' ?.,')} {when}{mark}"
         return complete
     return f"{complete.rstrip(' ?.,')} {when}{mark}"
 
