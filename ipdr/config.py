@@ -39,7 +39,7 @@ class Settings:
     max_memory_bytes: int = 8_000_000_000
     # Big GROUP BY / ORDER BY spill to disk past this many bytes instead of failing (0 = half the memory limit).
     spill_bytes: int = 0
-    # Seconds of silence from the database before the connection is checked (a stalled SSH tunnel is detected
+    # Seconds of silence from the database before the connection is checked (a stalled connection is detected
     # by a failed ping, so a long final merge is never cut off).
     stall_seconds: int = 30
     # Server-side result cache (seconds; 0 turns it off). The same SQL then answers in well under a second.

@@ -128,8 +128,8 @@ def _error_for(text: str, stats: dict, limit_s: float | None = None) -> QueryErr
 
 
 def _unreachable(e: Exception) -> QueryError:
-    return QueryError(f"Cannot reach the database at {settings.ch_url}: {e.__class__.__name__}. Check CH_URL in .env. If "
-                      "it is reached through an SSH tunnel, the tunnel must be open on this computer.", "network")
+    return QueryError(f"Cannot reach the database at {settings.ch_url}: {e.__class__.__name__}. Check CH_URL in .env, the "
+                      "network, and that this computer's IP is allowed on the database server.", "network")
 
 
 def _require_setup() -> None:
@@ -308,8 +308,8 @@ class ClickHouse:
                         if not self.ping():
                             raise QueryError(
                                 "The database stopped answering in the middle of the query and does not answer a "
-                                "check either. The SSH tunnel or the network has probably dropped: reopen it and ask "
-                                "again.", "stalled", stats)
+                                "check either. The network connection to the database has probably dropped: check it and "
+                                "ask again.", "stalled", stats)
                         progress.emit(kind="db", **{**self._view(stats, rows, started), "phase": "merging",
                                                     "note": "Still working: the database is combining the results "
                                                             "(it answered a check)."})
@@ -324,8 +324,8 @@ class ClickHouse:
                         raise QueryError("Stopped.", "cancelled", stats)
                     if exc_lines is not None:
                         break
-                    raise QueryError("The connection to the database dropped while the query was running. If it is "
-                                     "reached through an SSH tunnel, check that the tunnel is open.", "network", stats)
+                    raise QueryError("The connection to the database dropped while the query was running. Check the "
+                                     "network connection to the database and ask again.", "network", stats)
                 line = item.decode("utf-8", "replace") if isinstance(item, bytes) else item
                 if exc_lines is not None:
                     if line.strip() in ("__exception__",) or (exc_tag and line.strip().endswith(exc_tag)

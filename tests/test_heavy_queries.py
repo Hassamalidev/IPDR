@@ -223,7 +223,7 @@ def test_dropped_connection_with_dead_database_says_so(monkeypatch):
     monkeypatch.setattr(c, "ping", lambda timeout=8: False)
     with pytest.raises(QueryError) as e:
         c.query("SELECT 1")
-    assert e.value.kind == "network" and "tunnel" in str(e.value)
+    assert e.value.kind == "network" and "network connection" in str(e.value)
 
 
 def test_memory_error_runs_the_exact_split(monkeypatch):

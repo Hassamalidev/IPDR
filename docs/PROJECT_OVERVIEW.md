@@ -122,7 +122,7 @@ happens. This also keeps the connection alive through Cloudflare's 100-second ti
 | `dictionary.py` | Merges the built-in field descriptions, any uploaded data dictionary and the live table columns. Works offline if the database is down |
 | `retrieval.py` | Finds the verified examples most similar to a new question (word overlap with domain synonyms) and shows them to the model. Every "Mark as correct" click adds one, so accuracy grows with use |
 | `sql_guard.py` | Safety gate: allows exactly one SELECT on the IPDR table, blocks other tables, table functions, `SETTINGS` and `FORMAT`, adds a row limit, and requires a real time filter so nobody scans the whole table by accident |
-| `db.py` | ClickHouse client over HTTP: read-only mode, limits on run time and memory, query parameters (user text is never pasted into SQL). Streams every query with live progress, stops it on the server when the user presses Stop, detects a frozen SSH tunnel, retries a dropped connection once, and uses the server's result cache plus a 10-minute local one |
+| `db.py` | ClickHouse client over HTTP: read-only mode, limits on run time and memory, query parameters (user text is never pasted into SQL). Streams every query with live progress, stops it on the server when the user presses Stop, detects a frozen connection, retries a dropped connection once, and uses the server's result cache plus a 10-minute local one |
 | `split.py` | Rescue for a GROUP BY that runs out of memory: re-runs it as exact hash buckets of one grouping column and merges them in the query's own order |
 | `progress.py` | Carries live progress (AI reading/writing, records read, time left) from the agent, AI adapter and database layer to the browser |
 | `explore.py` | Explore module: turns filters (is, contains, starts with, one of, between…) into parameterised SQL; reads typed look-ups ("0325-3047295", "tiktok karachi", "jazz") into filters |
@@ -187,8 +187,8 @@ Example: *"pichle hafte karachi me sab se zyada kon si apps use hui?"*
   (partition pruning). The SQL guard enforces this.
 - Summing a whole month by app (1.57 billion rows) takes about 7 seconds. Counting the rows takes 0.01 seconds,
   because ClickHouse keeps counts in its metadata.
-- **Access:** the app connects over ClickHouse's HTTP interface (port 8123) through an SSH tunnel to the database
-  server. Every query runs with `readonly=2`, a time limit (30 minutes, `IPDR_MAX_EXEC_SECONDS`), a memory limit
+- **Access:** the app connects over ClickHouse's HTTP interface (port 8123), directly at
+  `110.93.200.244:8123` (no SSH tunnel since 2026-12-07; the database user is allowed by IP). Every query runs with `readonly=2`, a time limit (30 minutes, `IPDR_MAX_EXEC_SECONDS`), a memory limit
   (8 GB, with spill to disk past 4 GB) and a result limit. There is no limit on the date range.
 - **Heavy queries** (measured 2026-11-25 on the 32-core server):
   - ClickHouse already spreads one query over all 32 cores (100–300M rows/s). Splitting a query into parallel
@@ -304,7 +304,7 @@ Logins and roles; a proper read-only database user; a base map for the location 
 ```
 pip install -r requirements.txt
 copy .env.example .env          (database login, default AI provider)
-ssh -N -L 8123:localhost:8123 <database-server>     (tunnel to ClickHouse)
+(CH_URL=http://110.93.200.244:8123; ask the admin to allow your IP for the database user)
 python -m uvicorn ipdr.main:app --port 8000
 ```
 

@@ -1,7 +1,7 @@
 {
     "sqltools.connections": [
         {
-            "server": "http://localhost",
+            "server": "http://110.93.200.244",
             "port": 8123,
             "database": "wms_dist",
             "useJWT": false,

@@ -17,7 +17,8 @@ Open http://127.0.0.1:8000, go to **Settings**, choose an AI provider and paste 
 
 `.env` is not on GitHub, so every computer needs its own. The database address and login come only from
 there (`CH_URL` or `CH_HOST`/`CH_PORT`, `CH_USER`, `CH_PASSWORD`, `CH_DATABASE`, `IPDR_TABLE`). With
-`CH_URL=http://localhost:8123`, the SSH tunnel to the database must be open on that same computer.
+The database is reached directly: `CH_URL=http://110.93.200.244:8123` (no SSH tunnel), and the computer's public
+IP must be allowed for the database user on the server.
 A saved change in `.env` is used from the next request, without a restart (a page shows it within two
 minutes, or at once after a reload). Only `IPDR_STORE_PATH` and `IPDR_ANSWER_CACHE` need a restart. A real
 environment variable with the same name wins over `.env`, and an AI provider or model saved on the Settings
