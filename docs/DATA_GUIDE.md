@@ -23,7 +23,7 @@ first day (11 Oct) and the last (10 Nov) are partial.
 | **City** | `client_location` | `'<City> Pakistan'`. Special values: `Pakistan` = city unknown; `Punjab Pakistan`, `Sindh Pakistan`, `Khyber Pakhtunkhwa Pakistan` = province only; a few foreign places (Kabul, Tashkent, United States). Some names have accents (`Sādiqābād Pakistan`). |
 | **IP version** | `client_ip` | IPv6 subscribers have a `:` in `client_ip` (about 15% of identified subscribers on a day). |
 | **Address** | `loc`, `geo` | `geo` is `'lon,lat'` (longitude first). Always four parts: `House 1548, Street 29, Scheme 1, Islamabad Pakistan` or `Cell site 1846, Mall Road, Sector C, Islamabad Pakistan`. Part 3 is the area (10 names that repeat in every city: Civil Lines, Model Town, Town Ward, Scheme 1, Sector C, Phase 1, Phase 2, Block A, Block B, Satellite Town). `geo` holds the address's lon,lat; `client_geo` is just the city centre. |
-| **App** | `app_label`, `app_category` | About 430 labels, each in exactly one of 19 categories. One app can have several labels (YouTube has 7; TikTok 5). SSL, GoogleAPI and similar are background traffic, not apps. |
+| **App** | `app_label`, `app_category` | About 430 labels, each in exactly one of 19 categories. One app can have several labels (YouTube has 7; TikTok 5). SSL, GoogleAPI and similar are background traffic, not apps. The stored category of every label agrees with the vendor's `app_category_to_app_label_mapping.xlsx` (checked 2026-12-07; 2,765 labels in 23 categories there). Kinds of app the vendor has a category for are filtered on `app_category`: **VPN** = `Tunneling` except `SSL` and `STUN` (SSL alone is on every user's phone); **streaming** = `Streaming`, `HTTP_Video`, `P2P_Video`; **games** = `Game`. |
 | **Website** | `requested_server` | The hostname asked for (TLS SNI), about 7,500 a day; about 90% belong to a single app. Empty on about 8% of rows (QUIC video, WhatsApp, calls). |
 | **Server** | `server_ip`, `server_port`, `server_asn`, `server_location`, `server_geo` | `server_asn` is who owns the server (Google LLC, Facebook, Inc.). `server_location` is `'City Country'` or just `'Country'`. Ports: 443 web, 853 DNS-over-TLS (AdGuard), 5228 Android push, 5223 Apple push, 993 mail (IMAP over SSL). |
 | **Blocking** | `block_type` | 0 = allowed, 1–3 = blocked (1.3% of rows). Likely meanings (from the data, not from documentation): 1 = domain or app block (VK, Telegram, NordVPN, Xhamster: 86% of blocked rows); 2 = TCP drop on a few server IPs (QQ, Pornhub, Cloudflare ECH); 3 = UDP/QUIC block. VK, Telegram, NordVPN, Pornhub and Xhamster are blocked 100% of the time, and so are TrueCaller, Weather, Vshow, PoppoLive, SayHi, HotSpot, Xnxx and most VPN apps (Surfshark, PrivateVPN, Windscribe, Proton, Hola, Express). |
@@ -39,7 +39,7 @@ is_roaming, sessions, first_ttl, establish_latency, processing_time, egress/ingr
 | Form | Example | Notes |
 |---|---|---|
 | Mobile number, international | `923869624946` | Has IMSI, IMEI and cell data. |
-| Number, national | `03353016943` | A number is stored in **one** of the two forms, so a typed number is matched in both. |
+| Number, national | `03353016943` | A typed number is matched **only in the form typed** (team rule 2026-12-07): the same digits in the other form can be a different subscriber. On 9 Nov no number appeared in both forms (75,999 only 92…, 10,665 only 03…). |
 | Account code | `AJR37134768`, `GBQJ05629017`, `292022gyxuk` | No SIM data; house address. |
 | Unidentified | `100.65.228.1_30349` | Client IP and port: not a person. |
 

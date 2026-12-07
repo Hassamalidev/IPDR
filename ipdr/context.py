@@ -26,7 +26,8 @@ Keep every detail the person gave (app, ISP, place, site, number, period, measur
 in "top whatsapp nayatel users from islamabad", answers a different question.
 2. Understand words by their meaning, not their spelling. A word that names a KIND of app, service or \
 content (adult, porn, social media, VPN, dating, games, AI, music, calls, shopping, gambling...) is a concept: \
-filter with that concept's full app_label list from app_concepts in the data dictionary. Never search app_label \
+filter with that concept's filter from app_concepts in the data dictionary, exactly as written (an app_category \
+condition stays an app_category condition, never a typed list of labels). Never search app_label \
 for such a word; app names rarely contain the word for their kind. When a word could mean something this data \
 does not hold (age, gender, income, device model), use the meaning the data can answer, and state it as an \
 assumption: "adult" means adult-content apps, because there is no age data. Use "cannot_answer" only when no \
@@ -260,17 +261,32 @@ def template_example(question: str, sql: str) -> tuple[str, str]:
 _PHONE = re.compile(r"(?<!\d)(?:\+?92|0092|92|0)?[ -]?(3\d{2})[ -]?(\d{3})[ -]?(\d{4})(?!\d)")
 
 
+def typed_form(raw: str) -> str:
+    """The stored subscriber_id for a number exactly as it was typed (team rule 2026-12-07: '923466434887' and
+    '03466434887' can be different subscribers, so only one form is ever matched). 03... stays 03...; +92, 0092 and
+    92 give 92...; 10 digits without a prefix give 92... (the more common form: 76k numbers against 10k)."""
+    digits = re.sub(r"\D", "", raw or "")
+    if digits.startswith("0") and not digits.startswith("00"):
+        return digits
+    if digits.startswith("0092"):
+        return digits[2:]
+    return digits if digits.startswith("92") else "92" + digits
+
+
 def phones(text: str) -> list[tuple[str, str]]:
-    return [(m.group(0).strip(" -"), "92" + "".join(m.groups())) for m in _PHONE.finditer(text or "")]
+    return [(m.group(0).strip(" -"), typed_form(m.group(0))) for m in _PHONE.finditer(text or "")]
 
 
 def phone_forms(stored: str) -> list[str]:
-    return [stored, "0" + stored[2:]] if stored.startswith("92") and len(stored) == 12 else [stored]
+    """Only the form that was typed; the other form may be someone else."""
+    return [stored]
 
 
 def phone_sql(numbers: list[tuple[str, str]]) -> str:
-    ids = [f for _, stored in numbers for f in phone_forms(stored)]
-    return "subscriber_id IN (" + ", ".join(f"'{i}'" for i in dict.fromkeys(ids)) + ")"
+    ids = list(dict.fromkeys(stored for _, stored in numbers))
+    if len(ids) == 1:
+        return f"subscriber_id = '{ids[0]}'"
+    return "subscriber_id IN (" + ", ".join(f"'{i}'" for i in ids) + ")"
 
 
 def operators(text: str) -> list[tuple[str, str]]:
@@ -834,10 +850,10 @@ def sql_user_message(question: str, data_range: dict, today: str, turns: list[di
         lines.append("</reference_queries>")
     lines.append(f"<question>{question}</question>")
     if (found := phones(question)):
-        lines.append("<identifiers>A mobile number is stored in subscriber_id either in international form without "
-                     "'+' or in national form with a leading 0: " +
+        lines.append("<identifiers>A number is matched exactly in the form it was typed (92... and 03... with the same "
+                     "digits can be different subscribers; never add the other form): " +
                      "; ".join(f"{raw} is {phone_sql([(raw, stored)])}" for raw, stored in found) +
-                     ". Filter with that IN list for the question's period.</identifiers>")
+                     ". Filter with exactly that for the question's period.</identifiers>")
     if resolved:
         lines.append("<resolved>Already looked up for this question (exact stored values; no find_values needed):")
         lines += [f"- {r}" for r in resolved]

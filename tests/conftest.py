@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -79,4 +80,6 @@ catalog.set_data({
     "app_category": [[v, 1] for v in ["Streaming", "Game", "IM", "Web_Browsing", "Tunneling"]],
     "area": [[v, 1] for v in ["Model Town", "Block A", "Sector C", "Phase 1"]],
     "road": [[v, 1] for v in ["Mall Road", "Canal Road"]],
+    # every stored (app_label, app_category) pair of 2026-11-01, so kinds of app defined by app_category have labels
+    "label_category": json.loads((Path(__file__).parent / "fixtures" / "label_category.json").read_text(encoding="utf-8")),
 })

@@ -56,7 +56,9 @@ def test_missing_name_is_sent_back():
     assert agent.entity_missing("traffic to russian servers", sql + " AND endsWith(server_location, 'Russia')") is None
     assert "client_asn IN ('Fiber Beam Pvt Limited')" in agent.entity_missing("fiber beam users", sql)
     assert "'03353016943'" in agent.entity_missing("what did 0335-3016943 do", sql)
-    assert agent.entity_missing("what did 0335-3016943 do", sql + " AND subscriber_id = '923353016943'") is None
+    assert agent.entity_missing("what did 0335-3016943 do", sql + " AND subscriber_id = '03353016943'") is None
+    # the other form may be a different subscriber (team rule 2026-12-07)
+    assert agent.entity_missing("what did 0335-3016943 do", sql + " AND subscriber_id = '923353016943'")
 
 
 def test_karachi_in_the_time_zone_is_not_a_filter():

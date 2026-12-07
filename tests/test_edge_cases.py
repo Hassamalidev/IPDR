@@ -285,9 +285,10 @@ def test_extra_other_bucket_is_flagged():
     assert extra_other_bucket("adult sites in lahore", ok) is None
 
 
-@pytest.mark.parametrize("text,stored", [("what did 0325-3047295 do on 5 nov", "923253047295"),
+@pytest.mark.parametrize("text,stored", [("what did 0325-3047295 do on 5 nov", "03253047295"),
                                          ("+92 325 3047295 ka data", "923253047295"),
-                                         ("923001234567", "923001234567"), ("0300 1234567", "923001234567")])
+                                         ("923001234567", "923001234567"), ("0300 1234567", "03001234567"),
+                                         ("00923001234567", "923001234567"), ("3001234567", "923001234567")])
 def test_phone_numbers_are_converted(text, stored):
     from ipdr import context
     assert [s for _, s in context.phones(text)] == [stored]
@@ -303,7 +304,7 @@ def test_phone_question_gets_the_stored_form():
     from ipdr import context
     msg = context.sql_user_message("what did 0325-3047295 do on 5 nov", {"first": "x", "last": "y", "last_full_day": "2026-11-09"},
                                    "2026-11-13", [], [])
-    assert "subscriber_id IN ('923253047295', '03253047295')" in msg
+    assert "subscriber_id = '03253047295'" in msg and "923253047295" not in msg
 
 
 def test_operator_names_become_isp_filters():

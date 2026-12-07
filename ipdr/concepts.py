@@ -12,15 +12,67 @@ PATH = Path(__file__).with_name("app_concepts.yaml")
 
 
 @lru_cache(maxsize=1)
+def _concept_file() -> dict:
+    return yaml.safe_load(PATH.read_text(encoding="utf-8")) or {}
+
+
+def _category_labels() -> dict[str, list[str]]:
+    """Stored app_category -> its stored app_labels, from the value catalogue (read from the data, not typed)."""
+    from . import catalog
+    out: dict[str, list[str]] = {}
+    for lab, cat in (catalog._data or {}).get("label_category") or []:
+        out.setdefault(str(cat), []).append(str(lab))
+    return out
+
+
+_catalogue_key: tuple | None = None
+
+
 def catalogue() -> dict:
-    data = yaml.safe_load(PATH.read_text(encoding="utf-8")) or {}
+    """Every kind of app. A kind is either a list of app_labels or, better, one or more stored app_category values
+    (with app_labels left out of them): its SQL then filters app_category itself, and its labels are read from the
+    data, so a new app in that category is included without editing anything."""
+    global _catalogue_key
+    from . import catalog
+    data = catalog._data or {}
+    key = (data.get("built"), len(data.get("label_category") or []))
+    if key != _catalogue_key:
+        if _catalogue_key is not None:
+            _clear_derived()
+        _catalogue_key = key
+    return _catalogue(key)
+
+
+def _clear_derived() -> None:
+    for f in (_catalogue, _known_words, app_names, app_families, _app_spellings, _apps_in):
+        f.cache_clear()
+    try:
+        from . import shorthand
+        shorthand._lists.cache_clear()
+        shorthand._by_values.cache_clear()
+        shorthand._patterns.cache_clear()
+    except (ImportError, AttributeError):
+        pass
+
+
+@lru_cache(maxsize=1)
+def _catalogue(_key: tuple) -> dict:
+    by_category = _category_labels()
     out = {}
-    for key, c in data.items():
+    for key, c in _concept_file().items():
+        categories = [str(x) for x in c.get("categories", [])]
+        exclude = [str(x) for x in c.get("exclude", [])]
+        extra = [str(x) for x in c.get("labels", [])]
+        labels = [lab for cat in categories for lab in by_category.get(cat, []) if lab not in exclude]
+        labels += [x for x in extra if x not in labels]
         out[key] = {
             "key": key,
             "description": str(c.get("description", "")),
             "synonyms": [str(s).lower() for s in c.get("synonyms", [])],
-            "labels": [str(x) for x in c.get("labels", [])],
+            "labels": labels,
+            "extra_labels": extra,
+            "categories": categories,
+            "exclude": exclude,
             "hosts": str(c.get("hosts") or ""),
             "includes": [str(x) for x in c.get("includes", [])],
         }
@@ -31,6 +83,66 @@ def catalogue() -> dict:
             if part["hosts"]:
                 c["hosts"] = f"{c['hosts']}|{part['hosts']}" if c["hosts"] else part["hosts"]
     return out
+
+
+def _quoted(values) -> str:
+    return "(" + ", ".join("'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'" for v in values) + ")"
+
+
+def _own_condition(c: dict) -> str:
+    parts = []
+    if c.get("categories"):
+        cats = c["categories"]
+        cat = f"app_category = {_quoted(cats)[1:-1]}" if len(cats) == 1 else f"app_category IN {_quoted(cats)}"
+        parts.append(f"{cat} AND app_label NOT IN {_quoted(c['exclude'])}" if c.get("exclude") else cat)
+        if c.get("extra_labels"):
+            parts.append(f"app_label IN {_quoted(c['extra_labels'])}")
+    elif c["labels"]:
+        parts.append(f"app_label IN {_quoted(c['labels'])}")
+    if len(parts) == 1:
+        return f"({parts[0]})" if " AND " in parts[0] else parts[0]
+    return "(" + " OR ".join(f"({p})" if " AND " in p else p for p in parts) + ")" if parts else "0"
+
+
+def condition(key: str) -> str:
+    """The WHERE condition for every app of one kind (without its unlabelled sites, see hosts)."""
+    c = catalogue().get(key)
+    if not c:
+        return "0"
+    if not c["includes"]:
+        return _own_condition(c)
+    parts = [condition(sub) for sub in c["includes"]]
+    if c["categories"] or c["extra_labels"]:
+        parts.insert(0, _own_condition(c))
+    return "(" + " OR ".join(parts) + ")"
+
+
+def category_parts(key: str) -> list[tuple[list[str], list[str]]]:
+    """(categories, excluded labels) of a kind and of the kinds it includes."""
+    c = catalogue().get(key) or {}
+    out = [(c["categories"], c["exclude"])] if c.get("categories") else []
+    for sub in c.get("includes", []):
+        out += category_parts(sub)
+    return out
+
+
+def is_category(key: str) -> bool:
+    c = catalogue().get(key) or {}
+    return bool(c.get("categories")) or any(is_category(s) for s in c.get("includes", []))
+
+
+def summary(key: str, limit: int = 8) -> str:
+    """How a kind of app is defined, for assumptions shown to people."""
+    c = catalogue().get(key) or {}
+    if c.get("categories"):
+        text = f"app category {', '.join(c['categories'])}"
+        if c.get("exclude"):
+            text += f" except {', '.join(c['exclude'])}"
+        if c.get("extra_labels"):
+            text += f", plus {', '.join(c['extra_labels'])}"
+        return text
+    labels = c.get("labels") or []
+    return ", ".join(labels[:limit]) + ("…" if len(labels) > limit else "")
 
 
 def _norm(text: str) -> str:
@@ -98,7 +210,7 @@ def sql_list(key: str) -> str:
 def describe(c: dict, with_labels: bool = True) -> str:
     s = f"{c['key']}: {c['description']}"
     if with_labels:
-        s += f" app_label IN {sql_list(c['key'])}"
+        s += f" Filter: {condition(c['key'])}"
     if c["hosts"]:
         s += f" Unlabelled sites of this kind: match(requested_server, '{c['hosts']}')."
     return s
@@ -107,19 +219,20 @@ def describe(c: dict, with_labels: bool = True) -> str:
 def prompt_block(short: bool = False) -> str:
     lines = [
         "app_concepts:  # What kind of app each app_label is. Use these for any question about a KIND of app,",
-        "               # service or content. Words people use for each concept are in brackets.",
+        "               # service or content. Words people use for each concept are in brackets. A kind defined by",
+        "               # app_category is filtered on app_category exactly as written (never a typed list of labels).",
     ]
     for c in catalogue().values():
         words = ", ".join(c["synonyms"][:12])
         lines.append(f"  - {c['key']} [{words}]: {c['description']}")
-        if c["includes"]:
+        if c["includes"] and not is_category(c["key"]):
             lines.append(f"      {'KIND(' + repr(c['key']) + ') = ' if short else ''}app_label IN the labels of "
                          f"{', '.join(c['includes'])} together")
             continue
-        lines.append(f"      {'KIND(' + repr(c['key']) + ') = ' if short else ''}app_label IN {sql_list(c['key'])}")
+        lines.append(f"      {'KIND(' + repr(c['key']) + ') = ' if short else ''}{condition(c['key'])}")
         if c["hosts"]:
             lines.append(f"      unlabelled sites: match(requested_server, '{c['hosts']}'). When you include them, "
-                         f"name them with if(app_label IN {sql_list(c['key'])}, app_label, 'Other "
+                         f"name them with if({condition(c['key'])}, app_label, 'Other "
                          f"{c['key'].replace('_', ' ')} sites') so generic labels such as SSL never appear.")
     return "\n".join(lines)
 
@@ -340,13 +453,19 @@ def _apps_in(t: str) -> tuple:
     return tuple(n for n in app_names() if n in found)
 
 
+def _match_sql(key: str) -> str:
+    c = catalogue()[key]
+    cond = condition(key)
+    return f"({cond} OR match(requested_server, '{c['hosts']}'))" if c["hosts"] else cond
+
+
 def ranking_sql(key: str, start: str, end_exclusive: str, city: str | None = None, timezone: str = settings.timezone,
                 table: str = "") -> str:
     table = table or settings.full_table
     c = catalogue()[key]
     name = c["key"].replace("_", " ")
-    app = (f"if(app_label IN {sql_list(key)}, app_label, 'Other {name} sites')" if c["hosts"] else "app_label")
-    match_ = f"(app_label IN {sql_list(key)}" + (f" OR match(requested_server, '{c['hosts']}'))" if c["hosts"] else ")")
+    app = (f"if({condition(key)}, app_label, 'Other {name} sites')" if c["hosts"] else "app_label")
+    match_ = _match_sql(key)
     where_city = f"\n  AND {city_filter(city + ' Pakistan')}" if city else ""
     return (f"SELECT {app} AS app,\n"
             f"       uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,\n"
@@ -364,7 +483,7 @@ def total_sql(key: str, start: str, end_exclusive: str, city: str | None = None,
     table = table or settings.full_table
     c = catalogue()[key]
     name = c["key"].replace("_", " ")
-    match_ = f"(app_label IN {sql_list(key)}" + (f" OR match(requested_server, '{c['hosts']}'))" if c["hosts"] else ")")
+    match_ = _match_sql(key)
     where_city = f"\n  AND {city_filter(city + ' Pakistan')}" if city else ""
     return (f"SELECT '{name}' AS app_group,\n"
             f"       uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0) AS users,\n"

@@ -54,9 +54,9 @@ def test_time_rules():
 
 def test_msisdn_normalised():
     b = build(q(filters=[FilterIn(field="subscriber_id", op="eq", value="0325-3047295")]))
-    assert b.params["p0"] == "['923253047295', '03253047295']"
+    assert b.params["p0"] == "03253047295"  # only the form typed (team rule 2026-12-07)
     b = build(q(filters=[FilterIn(field="subscriber_id", op="in", value="+92 325 3047295, 03001234567")]))
-    assert b.params["p0"] == "['923253047295', '03253047295', '923001234567', '03001234567']"
+    assert b.params["p0"] == "['923253047295', '03001234567']"
     b = build(q(filters=[FilterIn(field="subscriber_id", op="eq", value="AJR37134768")]))
     assert b.params["p0"] == "AJR37134768"
 
@@ -164,7 +164,7 @@ def test_record_sql_is_parameterised():
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("0325-3047295", [("subscriber_id", "in", "923253047295, 03253047295")]),
+    ("0325-3047295", [("subscriber_id", "eq", "03253047295")]),
     ("tiktok karachi", [("city", "eq", "Karachi Pakistan"), ("app_group", "eq", "tiktok")]),
     ("snapchat in lahore", [("city", "eq", "Lahore Pakistan"), ("app_label", "in", "SnapChat, SnapChat_VoIP")]),
     ("adult sites isb", [("city", "eq", "Islamabad Pakistan"), ("app_group", "eq", "adult_content")]),

@@ -55,9 +55,20 @@ calls:
   labels: [Zoom, Zoom_TCPHeartBeat, GoogleMeet, MicrosoftTeams, MicrosoftTeams_VoIP, WebEX, AgoraVideoCall, WhatsApp_VoIP, IMO_VoIP,
            SnapChat_VoIP, Skype_IM, BOTIM, Totok, Welink, Slack_VoIP, TrueCaller, Ring]
 
+# A kind of app can be defined by the classifier's own app_category (the vendor's app_category_to_app_label_mapping):
+#   categories: stored app_category values; exclude: app_labels of those categories that are not this kind.
+# Its SQL then filters app_category itself and its labels are read from the data, so nothing is listed by hand.
+streaming:
+  description: Streaming apps and services - every app the classifier puts in its streaming categories (Streaming,
+    HTTP_Video, P2P_Video) - video, music, live and short-video streams. "Streaming" alone always means this.
+  synonyms: [streaming, "streaming apps", "streaming applications", "streaming app", "streaming services",
+             "streaming service", "streaming platforms", "streaming sites", "stream apps", streams]
+  categories: [Streaming, HTTP_Video, P2P_Video]
+
 video_streaming:
-  description: Watching video - YouTube, films, series, sports and video sites (not short-video social apps).
-  synonyms: [videos, streaming, "video streaming", "video apps", movies, movie, films, film, series, drama, dramas, ott, "watch videos", "online tv", "sports streaming"]
+  description: Watching video - YouTube, films, series, sports and video sites (not short-video social apps). For
+    "streaming" in general use the streaming kind (by app category).
+  synonyms: [videos, "video apps", movies, movie, films, film, series, drama, dramas, ott, "watch videos", "online tv", "sports streaming"]
   labels: [Youtube_QUIC_Video, Youtube_SSL_Video, Youtube_NonHTTP_Video, Youtube_Others, Youtube_Upload, GoogleVideoTranscoding,
            Netflix, Netflix_NonHTTP_Video, AmazonInstantVideo, AmazonInstantVideo_Video, HBOMax, StarzPlay, Crunchyroll,
            Dailymotion_NonHTTP_Video, DailyMotion_Others, Vimeo_Others, iQIYI_Others, MangGuoTV, Bilibili_NonHTTP_Video, Rutube,
@@ -77,30 +88,24 @@ music:
 entertainment:
   description: Entertainment as a whole - video streaming, live streaming, music and games together.
   synonyms: [entertainment, "entertainment apps", "fun apps", tafreeh, "time pass", timepass, "leisure apps"]
-  includes: [video_streaming, live_streaming, music, gaming]
+  includes: [streaming, video_streaming, live_streaming, music, gaming]
 
 gaming:
   description: Online games, game stores and game services.
   synonyms: [games, gaming, gamer, gamers, "online games", "mobile games", "game apps", pubg, "free fire"]
-  labels: [Roblox, Roblox_Game, FreeFire, Tencent_Game_Common, TencentGamesHelp, PUBG_Mobile, PUBG_Mobile_Download, PUBG_HeartBeat, PUBG,
-           Unity3D, CandyCrush, Garena_Game, YallaGame, YallaLudo, HelixJump, Miniclippt, MiniClip, PS_Game, PS_Update, XBOX_Live,
-           XBOX_Others, 8BallPool, GameLoft, GameCenter, Outfit, SuperCell_Common, Minecraft, Steam_Game, Steam_Download,
-           Steamcommunity, SubwaySurfers, Rockstargames, Playrix, Voodoo, CallOfDuty, WangYi_Game_Common, PES, Mihoyo, Fortnite,
-           ROV, Township, Blizzard, Socialpoint, ClashOfClans, ClashRoyale, BlockmanGo, Biligame, Ubisoft, LOL, Riotgames, Riot,
-           Microsoft_Game_Data, Valorant, ToonBlast, Zynga, Gardenscapes, Homescapes, EaFIFA, EAGamesFlat, Wargaming, Netmarble,
-           RocketLeague, Activision, TheDivision, HonKaiStarRail, Gtarcade, Simcitybuildit, Gametaptap, WII_Data, Genshin,
-           DreamLeagueSoccer, MoonActive, Vivox, OculusVR]
+  categories: [Game]
 
 vpn_proxy:
-  description: VPN apps a person installs to tunnel traffic (NordVPN, Hotspot Shield, Cloudflare WARP...). Not the relays
-    built into phones and browsers (privacy_relay); "VPN or proxy" means both.
+  description: VPN - every app the classifier puts in the Tunneling category except SSL and STUN, which are protocols
+    on almost every phone, not VPN use (team rule 2026-12-07). Covers NordVPN, Surfshark, Hotspot Shield, Cloudflare
+    WARP, iCloud Private Relay and every other tunneling app.
   synonyms: [vpn, vpns, "vpn apps", tunnel, tunneling, tunnelling, "bypass", "vpn users"]
-  labels: [NordVPN, SurfsharkVPN, ZenmateVPN, PrivateVPN, WindscribeVPN, ProtonVPN, HolaVPN, ExpressVPN, VPNSuperUnlimitedProxy,
-           Cloudflare_Warp, SuperVPN, TurboVPN, TouchVPN, CyberGhost, VyprVPN, VpnMaster, AnchorFree, HotSpot]
+  categories: [Tunneling]
+  exclude: [SSL, STUN]
 
 privacy_relay:
   description: Privacy relays and proxies built into phones and browsers - iCloud Private Relay (on by default for iCloud+
-    on iPhones), Opera Mini's compression proxy, Aloha browser's built-in VPN. Not apps installed to tunnel traffic.
+    on iPhones; also part of VPN), Opera Mini's compression proxy, Aloha browser's built-in VPN.
   synonyms: [proxy, proxies, "private relay", "icloud private relay", "hide ip", anonymizer, "privacy relay", "browser vpn"]
   labels: [iCloudPrivateRelay, OperaMini_Socks, AlohaMobile]
 

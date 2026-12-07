@@ -190,6 +190,8 @@ def test_meeting_follow_up_end_to_end(monkeypatch):
     assert any("rows of an earlier answer" in n for n in notes)
 
 
-def test_phone_number_matches_both_stored_forms():
-    assert context.phone_sql(context.phones("what did 0335-3016943 do")) == \
-        "subscriber_id IN ('923353016943', '03353016943')"
+def test_phone_number_matches_only_the_form_typed():
+    # team rule 2026-12-07: 923466434887 and 03466434887 can be different subscribers
+    assert context.phone_sql(context.phones("what did 0335-3016943 do")) == "subscriber_id = '03353016943'"
+    assert context.phone_sql(context.phones("vpn apps of 923466434887 last week")) == "subscriber_id = '923466434887'"
+    assert context.phone_sql(context.phones("+92 346 6434887")) == "subscriber_id = '923466434887'"

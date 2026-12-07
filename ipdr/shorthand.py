@@ -287,6 +287,18 @@ def _call(name: str, args: list[str], days: str = "") -> str:
             return concepts.city_filter(f"{cities[0]} Pakistan")
         return f"{concepts.LOC_CITY} IN {_quote(f'{c} Pakistan' for c in cities)}"
     apps, kinds, isps = _lists()
+    if name in ("KIND", "APP"):
+        # A kind defined by app_category is filtered on app_category itself (VPN = Tunneling without SSL and STUN),
+        # never on a list of labels typed out.
+        keys = {_key(k): k for k in concepts.catalogue()}
+        for k, c in concepts.catalogue().items():  # KIND('vpn'), APP('streaming'): the words people use
+            for s in c["synonyms"]:
+                keys.setdefault(_key(s), k)
+        found_keys = [keys.get(_key(_text(a))) for a in args]
+        if all(found_keys) and (name == "KIND" or not any(_key(_text(a)) in apps for a in args)) \
+                and any(concepts.is_category(k) for k in found_keys):
+            conds = [concepts.condition(k) for k in dict.fromkeys(found_keys)]
+            return conds[0] if len(conds) == 1 else "(" + " OR ".join(conds) + ")"
     wanted: list[str] = []
     for a in args:
         raw, key = _text(a), _key(_text(a))
@@ -434,6 +446,11 @@ def _patterns(_tz_name: str = "") -> list[tuple[re.Pattern, object]]:
         (re.compile(rf"start_time{s}>={s}{stamp}\s+AND\s+start_time{s}<{s}{stamp}", re.I), _compress_days),
         (rx(concepts.app_family_sql()), "APP_NAME"),
         (rx(concepts.isp_brand_sql()), "ISP_NAME"),
+        # A kind defined by app_category, matched without its outer brackets (they may be a countIf's own), and
+        # never right after NOT: NOT a AND b is (NOT a) AND b, not NOT KIND(...).
+        *[(re.compile(r"(?<![\w.])(?<!NOT )" + rx(_unwrap(cond)).pattern + r"(?![\w])", re.I), f"KIND('{key}')")
+          for cond, key in sorted(((concepts.condition(k), k) for k in concepts.catalogue() if concepts.is_category(k)),
+                                  key=lambda x: -len(x[0]))],
         (re.compile(r"(?<![\w.])(app_label|client_asn)\s+IN\s*\(([^()]*)\)", re.I), _compress_list),
         (rx(USERS), "USERS"),
         (re.compile(rf"position\({s}subscriber_id{s},{s}'_'{s}\){s}={s}0", re.I), "IDENTIFIED"),
@@ -456,6 +473,19 @@ def _patterns(_tz_name: str = "") -> list[tuple[re.Pattern, object]]:
         (rx(f"toHour(toDateTime(start_time, '{_tz()}'))"), "HOUR"),
         (rx(f"toDateTime(start_time, '{_tz()}')"), "LOCAL_TIME"),
     ]
+
+
+def _unwrap(cond: str) -> str:
+    """'(a AND b)' -> 'a AND b' when the outer brackets enclose the whole condition."""
+    if not (cond.startswith("(") and cond.endswith(")")):
+        return cond
+    depth = 0
+    for i, ch in enumerate(cond):
+        depth += ch == "("
+        depth -= ch == ")"
+        if depth == 0 and i < len(cond) - 1:
+            return cond
+    return cond[1:-1]
 
 
 def compress(text: str, names: dict[str, str] | None = None) -> str:

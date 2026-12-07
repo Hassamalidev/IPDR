@@ -128,17 +128,16 @@ def normalize_msisdn(v: str) -> str:
     if not re.fullmatch(r"[\d\s()+-]+", v.strip()):
         return v.strip()
     digits = re.sub(r"\D", "", v)
-    if digits.startswith("0") and len(digits) == 11:
-        return "92" + digits[1:]
     if digits.startswith("0092"):
         return digits[2:]
     if len(digits) == 10 and digits.startswith("3"):
         return "92" + digits
-    return digits or v.strip()
+    return digits or v.strip()  # 03... stays 03...: the form typed is the subscriber meant
 
 
 def msisdn_forms(v: str) -> list[str]:
-    return [v, "0" + v[2:]] if re.fullmatch(r"92\d{10}", v) else [v]
+    """Only the form typed (team rule 2026-12-07): 92... and 03... with the same digits can be different people."""
+    return [v]
 
 
 def _number_items(v: str) -> list[str]:
@@ -266,7 +265,13 @@ def _where(q: ExploreQuery, fmap: dict, params: dict) -> list[str]:
         if kind == "group":
             if op not in valid:
                 raise ExploreError(f"'{op}' is not a valid condition for {col}.")
-            labels = concepts.labels(f.value.strip())
+            key = f.value.strip()
+            if key not in concepts.catalogue():
+                raise ExploreError("Choose an app group from the list.")
+            if concepts.is_category(key):  # built from the concept file and stored values, all quoted
+                parts.append(f"{'NOT ' if op == 'ne' else ''}{concepts.condition(key)}")
+                continue
+            labels = concepts.labels(key)
             if not labels:
                 raise ExploreError("Choose an app group from the list.")
             params[p] = labels
@@ -295,8 +300,9 @@ def _where(q: ExploreQuery, fmap: dict, params: dict) -> list[str]:
             elif col == "subscriber_id" and op in ("contains", "not_contains", "starts") and _phone_like(value):
                 nsn = _national_digits(value)
                 if op == "starts":
-                    params[p + "a"], params[p + "b"] = "92" + nsn, "0" + nsn
-                    parts.append(f"(startsWith({col}, {{{p}a:String}}) OR startsWith({col}, {{{p}b:String}}))")
+                    digits = re.sub(r"\D", "", value)
+                    params[p] = ("0" if digits.startswith("0") and not digits.startswith("00") else "92") + nsn
+                    parts.append(f"startsWith({col}, {{{p}:String}})")
                 else:
                     params[p] = nsn
                     parts.append(f"position({col}, {{{p}:String}}) {'>' if op == 'contains' else '='} 0")
@@ -427,8 +433,8 @@ def interpret(text: str) -> dict:
 
     found = phones(rest)
     if found:
-        ids = [f for _, stored in found for f in msisdn_forms(stored)]
-        filters.append({"field": "subscriber_id", "op": "in", "value": ", ".join(ids)})
+        ids = list(dict.fromkeys(f for _, stored in found for f in msisdn_forms(stored)))
+        filters.append({"field": "subscriber_id", "op": "in" if len(ids) > 1 else "eq", "value": ", ".join(ids)})
         said.append("subscriber " + ", ".join(stored for _, stored in found))
         for raw, _ in found:
             rest = rest.replace(raw, " ")

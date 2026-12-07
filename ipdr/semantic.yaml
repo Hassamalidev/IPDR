@@ -87,10 +87,12 @@ question_guide:
     only the province is known: splitByString(', ', loc)[-1] IN ('Punjab Pakistan', 'Sindh Pakistan', 'Khyber Pakhtunkhwa Pakistan')
     account codes (not phone numbers): position(subscriber_id, '_') = 0 AND NOT match(subscriber_id, '^(92[0-9]{10}|03[0-9]{9})$')
     a named category (Streaming category, Game category, IM category): app_category = '<name>' (every app in it)
+    VPN / VPN users / tunneling: app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')
+    streaming / streaming apps: app_category IN ('Streaming', 'HTTP_Video', 'P2P_Video')
     ports: Apple push = server_port 5223, Android push = 5228, IMAP over SSL = 993, DNS over TLS = 853, source port = client_port
     total time / total hours / in total: sum over all rows, never divided by users
   identifiers_people_type:
-    phone number (0325-3047295, +92..., 92...): subscriber_id IN ('923253047295', '03253047295')
+    phone number, exactly the form typed (0325-3047295 = subscriber_id = '03253047295'; +92 325 3047295 or 923253047295 = subscriber_id = '923253047295'): never add the other form, it can be a different subscriber
     account code (AJR37134768, acct56321665, user11433910, fiber45060543, 292022gyxuk): subscriber_id = 'AJR37134768'
     IP 100.64.x.x - 100.127.x.x (carrier NAT) or 2001:db8:...: client_ip (one subscriber per IP), and any other public IP is server_ip
     15 digits starting 410: imsi (other 15 digits are imei)
@@ -200,9 +202,9 @@ columns:
   cap_ip: IP of the capture probe that recorded the flow.
   subscriber_id: >-
     Subscriber identity (String). Four forms. (1) Mobile numbers in international form '923253047295' (these
-    carry imsi, imei, mcc, mnc, lac, cid). (2) Numbers in national form '03253047295'. A number is stored in
-    ONE of the two forms, so a typed 0325-3047295 must match both: subscriber_id IN ('923253047295',
-    '03253047295'). (3) Account codes in several styles: 'AJR37134768', 'BZ58568609', 'GBQJ05629017',
+    carry imsi, imei, mcc, mnc, lac, cid). (2) Numbers in national form '03253047295'. A typed number is
+    matched only in the form typed (0325-3047295 = '03253047295'; 92... = '92...'): the same digits in the
+    other form can be a different subscriber (team rule 2026-12-07). (3) Account codes in several styles: 'AJR37134768', 'BZ58568609', 'GBQJ05629017',
     'acct56321665', 'user11433910', 'fiber45060543', 'bb90958732', '292022gyxuk', '103046pkm'. (4)
     '<client_ip>_<port>', e.g. '100.67.126.11_17005', when the subscriber was not identified (about 53% of
     records, different on almost every record). (1)-(3) are identified subscribers; count users with the
@@ -220,7 +222,12 @@ columns:
   server_geo: Server 'lon,lat'. Can be empty.
   server_asn: Organisation that owns the server IP, e.g. 'Cloudflare, Inc.', 'Apple Inc.', 'Google LLC'.
   requested_server: "Website / domain / hostname the subscriber asked for (TLS SNI), e.g. 'api.vk.ru'. Empty on about 8% of rows (QUIC/UDP video, WhatsApp, Google Meet): use app_label for those."
-  app_category: One of 19 categories, see value_lists.
+  app_category: >-
+    The classifier's category of the app (vendor mapping: each app_label belongs to exactly one category, e.g.
+    WhatsApp_VoIP is VoIP, WhatsAPP_Web is IM). One of 19 values, see value_lists. A kind of app the vendor has a
+    category for is filtered on app_category, not on a typed list of labels: VPN = app_category = 'Tunneling' AND
+    app_label NOT IN ('SSL', 'STUN') (SSL and STUN are protocols on almost every phone); streaming apps =
+    app_category IN ('Streaming', 'HTTP_Video', 'P2P_Video'); games = app_category = 'Game'.
   app_label: Application name from traffic classification, about 430 values, e.g. 'TikTok', 'WhatsAPP', 'Youtube_QUIC_Video'.
   l4_protocol: TCP or UDP.
   c2s_pkt_num: Packets uplink (subscriber to server). Only for questions that say packets; connections are records, counted with count() / countIf(), never a sum of packets.
@@ -327,7 +334,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-05 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-06 00:00:00', 'Asia/Karachi')
-        AND app_category = 'Streaming'
+        AND app_category IN ('Streaming', 'HTTP_Video', 'P2P_Video')
       GROUP BY hour_of_day
       ORDER BY hour_of_day
 
@@ -348,7 +355,7 @@ examples:
       LIMIT 20
 
   - question: What did 0325-3047295 use on 5 November?
-    notes: A typed number is stored as 92... or as 03..., so match both forms. A specific subscriber, so per-subscriber detail is fine.
+    notes: The number was typed as 03..., so it is matched as 03... only (the 92... form can be someone else). A specific subscriber, so per-subscriber detail is fine.
     sql: |
       SELECT app_label AS app,
              count() AS connections,
@@ -358,7 +365,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-05 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-06 00:00:00', 'Asia/Karachi')
-        AND subscriber_id IN ('923253047295', '03253047295')
+        AND subscriber_id = '03253047295'
       GROUP BY app
       ORDER BY connections DESC
 
@@ -483,7 +490,7 @@ examples:
       ORDER BY hour, connections DESC
 
   - question: Which websites did 0325-3047295 visit last week and how often
-    notes: Websites of one person, so requested_server grouped; a typed number matches both stored forms.
+    notes: Websites of one person, so requested_server grouped; the number is matched only in the form typed (03...).
     sql: |
       SELECT requested_server AS website,
              count() AS connections,
@@ -492,7 +499,7 @@ examples:
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
-        AND subscriber_id IN ('923253047295', '03253047295')
+        AND subscriber_id = '03253047295'
         AND requested_server != ''
       GROUP BY website
       ORDER BY connections DESC
@@ -531,16 +538,16 @@ examples:
       LIMIT 50
 
   - question: Users who used both TikTok and VPN apps last week
-    notes: Two conditions on the same person, so group by subscriber and keep those with both (countIf > 0 for each). VPN is the vpn_proxy concept, every label.
+    notes: Two conditions on the same person, so group by subscriber and keep those with both (countIf > 0 for each). VPN is the vpn_proxy concept - the Tunneling category without SSL and STUN.
     sql: |
       SELECT subscriber_id,
              countIf(app_label LIKE 'TikTok%') AS tiktok_connections,
-             countIf(app_label IN ('NordVPN', 'SurfsharkVPN', 'ZenmateVPN', 'PrivateVPN', 'WindscribeVPN', 'ProtonVPN', 'HolaVPN', 'ExpressVPN', 'VPNSuperUnlimitedProxy', 'Cloudflare_Warp', 'SuperVPN', 'TurboVPN', 'TouchVPN', 'CyberGhost', 'VyprVPN', 'VpnMaster', 'AnchorFree', 'HotSpot', 'AlohaMobile', 'iCloudPrivateRelay', 'OperaMini_Socks')) AS vpn_connections
+             countIf(app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')) AS vpn_connections
       FROM wms_dist.ntc_ssl_log
       WHERE start_time >= toUnixTimestamp('2026-11-03 00:00:00', 'Asia/Karachi')
         AND start_time <  toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')
         AND position(subscriber_id, '_') = 0
-        AND (app_label LIKE 'TikTok%' OR app_label IN ('NordVPN', 'SurfsharkVPN', 'ZenmateVPN', 'PrivateVPN', 'WindscribeVPN', 'ProtonVPN', 'HolaVPN', 'ExpressVPN', 'VPNSuperUnlimitedProxy', 'Cloudflare_Warp', 'SuperVPN', 'TurboVPN', 'TouchVPN', 'CyberGhost', 'VyprVPN', 'VpnMaster', 'AnchorFree', 'HotSpot', 'AlohaMobile', 'iCloudPrivateRelay', 'OperaMini_Socks'))
+        AND (app_label LIKE 'TikTok%' OR (app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')))
       GROUP BY subscriber_id
       HAVING tiktok_connections > 0 AND vpn_connections > 0
       ORDER BY vpn_connections DESC

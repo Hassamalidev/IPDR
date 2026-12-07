@@ -525,7 +525,8 @@ def test_nearby_people():
                            "AND subscriber_id != 'TXF23365423' GROUP BY subscriber_id ORDER BY km LIMIT 10")
     assert "greatCircleDistance" in sql and agent.wrong_person('10 users near "TXF23365423"', sql) is None
     assert "KM_FROM('TXF23365423')" in shorthand.compress(sql)
-    assert "'923253047295', '03253047295'" in shorthand.expand("SELECT KM_FROM('0325-3047295') FROM records WHERE DAYS('2026-11-09')")
+    near = shorthand.expand("SELECT KM_FROM('0325-3047295') FROM records WHERE DAYS('2026-11-09')")
+    assert "('03253047295')" in near and "923253047295" not in near
     with pytest.raises(shorthand.ShorthandError):
         shorthand.expand("SELECT KM_FROM('x')")
 
@@ -610,7 +611,8 @@ def test_connections_named_as_people_are_counted_as_people():
     sql = shorthand.expand("SELECT countIf(KIND('vpn_proxy')) AS vpn_users, round(100 * countIf(KIND('vpn_proxy')) / USERS, 2) AS share_pct "
                            "FROM records WHERE DAYS('2026-11-05')")
     new = agent.fix_people_counted_as_rows(q, sql)
-    assert "countIf" not in new and new.count("uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0 AND (app_label IN") == 2
+    assert "countIf" not in new and new.count(
+        "uniqExactIf(subscriber_id, position(subscriber_id, '_') = 0 AND ((app_category = 'Tunneling' AND app_label NOT IN") == 2
     sql_guard.check(new)
     conns = shorthand.expand("SELECT countIf(KIND('vpn_proxy')) AS vpn_connections FROM records WHERE DAYS('2026-11-05')")
     assert agent.fix_people_counted_as_rows(q, conns) is None

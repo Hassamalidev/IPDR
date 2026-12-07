@@ -54,12 +54,46 @@ def test_both_ways(short, full):
 
 @pytest.mark.parametrize("key", list(concepts.catalogue()))
 def test_every_kind_of_app_comes_back_the_same(key):
+    if concepts.is_category(key):  # filtered on app_category itself, never a typed list of labels
+        full = concepts.condition(key)
+        short = shorthand.compress(full)
+        assert f"KIND('{key}')" in short, short
+        assert squeeze(shorthand.expand(short)).strip("()") == squeeze(full).strip("()")
+        return
     full = f"app_label IN {concepts.sql_list(key)}"
     if not concepts.labels(key):
         pytest.skip("no labels")
     short = shorthand.compress(full)
     back = shorthand.expand(short)
     assert set(re.findall(r"'([^']+)'", back)) == set(concepts.labels(key)), short
+
+
+def test_vpn_is_the_tunneling_category_without_ssl_and_stun():
+    sql = shorthand.expand("SELECT USERS AS users FROM records WHERE DAYS('2026-11-09') AND KIND('vpn_proxy')")
+    assert "(app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN'))" in sql
+    assert "NordVPN" not in sql  # no typed list of labels
+    assert shorthand.expand("SELECT 1 FROM records WHERE DAYS('2026-11-09') AND APP('vpn')") == \
+        shorthand.expand("SELECT 1 FROM records WHERE DAYS('2026-11-09') AND KIND('vpn_proxy')")
+
+
+def test_streaming_is_the_streaming_categories():
+    sql = shorthand.expand("SELECT USERS AS users FROM records WHERE DAYS('2026-11-09') AND KIND('streaming')")
+    assert "app_category IN ('Streaming', 'HTTP_Video', 'P2P_Video')" in sql
+
+
+def test_a_category_kind_inside_count_if_keeps_its_brackets():
+    full = ("SELECT countIf(app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')) AS vpn_connections "
+            "FROM wms_dist.ntc_ssl_log WHERE start_time >= toUnixTimestamp('2026-11-09 00:00:00', 'Asia/Karachi') AND "
+            "start_time < toUnixTimestamp('2026-11-10 00:00:00', 'Asia/Karachi')")
+    short = shorthand.compress(full)
+    assert "countIf(KIND('vpn_proxy'))" in short, short
+    assert "countIf((app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')))" in shorthand.expand(short)
+
+
+def test_not_before_a_category_condition_is_not_folded_into_kind():
+    # NOT a AND b is (NOT a) AND b: it must not become NOT KIND(...), which would negate both
+    text = "WHERE NOT app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')"
+    assert "KIND(" not in shorthand.compress(text)
 
 
 @pytest.mark.parametrize("name", [n for n, c in concepts.isp_catalogue().items() if c["asn"]])

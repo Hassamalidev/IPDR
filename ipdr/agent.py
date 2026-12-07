@@ -61,7 +61,7 @@ def _tool_find_values(column: str, search: str, data_range: dict) -> str:
                 "count() AS connections ... WHERE <period> AND that filter GROUP BY subscriber_id ORDER BY connections DESC.")
     phone = context.phones(search) if column == "subscriber_id" else []
     if phone:
-        search = phone[0][1][2:]
+        search = phone[0][1]
     pattern = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     sql = f"""
         SELECT {column} AS value, count() AS rows
@@ -1972,8 +1972,8 @@ def _answer(question: str, turns: list[dict], cfg: LLMConfig, data_range: dict,
             elif plan["status"] != "ok" and not phone_pushed and (numbers := context.phones(question)):
                 phone_pushed = True
                 say("Looking the number up in its stored form")
-                feedback = (f"Not accepted yet: a mobile number is stored in subscriber_id as 92XXXXXXXXXX or as "
-                            f"03XXXXXXXXX. Query the question's period with {context.phone_sql(numbers)}, test it, and "
+                feedback = (f"Not accepted yet: a number is matched in subscriber_id exactly as it was typed. Query "
+                            f"the question's period with {context.phone_sql(numbers)}, test it, and "
                             "submit it. Say the number has no records only if that query returns no rows.")
             elif plan["status"] != "ok" and not operator_pushed and (op_note := context.operator_note(question)):
                 operator_pushed = True
@@ -2507,7 +2507,7 @@ def _answer_with_fallback(fallback, model_plan: dict, steps: list, usage: dict, 
         "explanation": (f"Ranks every app in the '{name}' group ({c['description']}) by identified users, then by "
                         "connections. Produced by the system's standard ranking, because the AI did not complete this "
                         "question."),
-        "assumptions": [{"label": "Group", "value": f"{name}: {', '.join(c['labels'][:8])}{'…' if len(c['labels']) > 8 else ''}"},
+        "assumptions": [{"label": "Group", "value": f"{name}: {concepts.summary(c['key'])}"},
                         {"label": "Measure", "value": "Identified users, then connections"}]
                        + ([{"label": "Area", "value": f"{city} (city level)"}] if city else []),
         "chart": {"type": "bar", "x": "app", "y": "users", "series": ""},
@@ -4414,7 +4414,7 @@ def fix_near_excludes_the_person(question: str, sql: str) -> str | None:
     if not who:
         return None
     w = re.escape(who[0])
-    # The person alone, or the person in all their stored forms ('923008524924', '03008524924'; 2026-12-03).
+    # The person alone (subscriber_id = '...' or IN ('...'), one stored form; 2026-12-03).
     new = re.sub(rf"(?i)\bsubscriber_id\s+IN\s*\(([^()]*'{w}'[^()]*)\)",
                  lambda m: f"subscriber_id NOT IN ({m.group(1)}) AND IDENTIFIED", c)
     new = re.sub(rf"(?i)\bsubscriber_id\s*=\s*'{w}'(?!\s*\))", f"subscriber_id != '{who[0]}' AND IDENTIFIED", new)
@@ -5095,7 +5095,7 @@ def generic_in_ranking(question: str, sql: str, result) -> str | None:
             name = c["key"].replace("_", " ")
             return (f"Not accepted yet: the rows named {', '.join(found)} are {name} sites found by requested_server "
                     f"that the classifier left unlabelled. Do not exclude them. Name them in the SELECT with "
-                    f"if(app_label IN {concepts.sql_list(c['key'])}, app_label, 'Other {name} sites') AS app, group by "
+                    f"if({concepts.condition(c['key'])}, app_label, 'Other {name} sites') AS app, group by "
                     "that, test, and submit again.")
     return (f"Not accepted yet: the top rows include background traffic ({', '.join(found)}), which is not an app people "
             "choose to use. Exclude the generic labels listed in the data dictionary with app_label NOT IN (...), test, "
@@ -5228,22 +5228,27 @@ def concept_incomplete(question: str, sql: str) -> str | None:
     left_out = excluded_words(question)
     if left_out & set(c["key"].split("_")) or any(syn in left_out for syn in c["synonyms"]):
         return None
+    name = c["key"].replace("_", " ")
+    cond = concepts.condition(c["key"])
+    if concepts.is_category(c["key"]):
+        verdict = _category_concept_check(c, name, cond, sql or "")
+        if verdict is not False:
+            return verdict
     if len(c["labels"]) < 2 and not c["hosts"]:
         return None
-    name = c["key"].replace("_", " ")
     used = [lab for lab in c["labels"] if f"'{lab}'" in (sql or "")]
     if not used:
         if _LABEL_PATTERN.search(sql or ""):
             return None
         return (f"Not accepted yet: the question is about {name} apps ({c['description']}), but the SQL does not use "
                 f"that group. A word in the question is not a value to search for in other columns. Filter with "
-                f"app_label IN {concepts.sql_list(c['key'])}, test, and submit again. If the question really means "
+                f"{cond}, test, and submit again. If the question really means "
                 "something else, submit the same answer again and say why in the explanation.")
     if len(used) == len(c["labels"]):
         if c["hosts"] and "requested_server" not in (sql or ""):
             return (f"Check: {name} also has sites the classifier does not label (they appear as SSL or other apps). "
                     f"Include them: add OR match(requested_server, '{c['hosts']}') to the app filter and name them in "
-                    f"the SELECT with if(app_label IN {concepts.sql_list(c['key'])}, app_label, 'Other {name} sites'). "
+                    f"the SELECT with if({cond}, app_label, 'Other {name} sites'). "
                     "Test, and submit again.")
         return None
     missing = [lab for lab in c["labels"] if lab not in used]
@@ -5251,6 +5256,37 @@ def concept_incomplete(question: str, sql: str) -> str | None:
     return (f"Check: the question is about {name}, which has {len(c['labels'])} app_labels, but "
             f"the SQL uses {len(used)}. Missing: {shown}. Add them unless leaving them out is right for "
             "this question; if it is, submit the same answer again (or confirm it).")
+
+
+def _category_concept_check(c: dict, name: str, cond: str, sql: str):
+    """A kind of app defined by app_category (VPN = Tunneling without SSL and STUN; streaming = the streaming
+    categories). The SQL must filter those categories, leave out the excluded labels, and not swap in a typed list
+    of labels (which misses every app not in today's list). None = fine."""
+    parts = concepts.category_parts(c["key"])
+    cats = [cat for cats, _ in parts for cat in cats]
+    uses_category = bool(re.search(r"(?i)\bapp_category\b", sql)) and all(f"'{cat}'" in sql for cat in cats)
+    if uses_category:
+        missing = [x for _, ex in parts for x in ex if not re.search(rf"(?is)app_label\s+NOT\s+IN\s*\([^()]*'{re.escape(x)}'", sql)]
+        if missing:
+            return (f"Not accepted yet: {name} is {concepts.summary(c['key'])}. The SQL filters the category but keeps "
+                    f"{', '.join(missing)}, which {'is a protocol' if len(missing) == 1 else 'are protocols'} on almost "
+                    f"every phone, not {name}. Filter with {cond}, test, and submit again.")
+        if c["hosts"] and "requested_server" not in sql:
+            return (f"Check: {name} also has sites the classifier does not label. Include them: add OR "
+                    f"match(requested_server, '{c['hosts']}') to the filter and name them in the SELECT with "
+                    f"if({cond}, app_label, 'Other {name} sites'). Test, and submit again.")
+        return None
+    if _LABEL_PATTERN.search(sql):
+        return None
+    used = [lab for lab in c["labels"] if f"'{lab}'" in sql]
+    if used:
+        return (f"Check: {name} is defined by app category ({concepts.summary(c['key'])}), so every app in it counts, "
+                f"including ones not in a typed list. Filter with {cond} instead of a list of app_labels, test, and "
+                "submit again. If leaving apps out is right for this question, submit the same answer again.")
+    return (f"Not accepted yet: the question is about {name} apps ({c['description']}), but the SQL does not use "
+            f"that group. A word in the question is not a value to search for in other columns. Filter with {cond}, "
+            "test, and submit again. If the question really means something else, submit the same answer again and "
+            "say why in the explanation.")
 
 
 _LABEL_PATTERN = re.compile(r"app_label\s+(NOT\s+)?(I?LIKE)\s|match\(\s*app_label|startsWith\(\s*app_label", re.I)
@@ -5603,7 +5639,7 @@ def resolved_names(question: str, data_range: dict, turns: list[dict] | None = N
     for c in concepts.match(question)[:2]:
         if c["key"] in names or (calls and c["key"] == "calls"):
             continue
-        line = f"{c['key'].replace('_', ' ')} (kind of app: {c['description']}): app_label IN {concepts.sql_list(c['key'])}"
+        line = f"{c['key'].replace('_', ' ')} (kind of app: {c['description']}): {concepts.condition(c['key'])}"
         if c["hosts"]:
             line += (f"; unlabelled sites of this kind: match(requested_server, '{c['hosts']}'), named "
                      f"'Other {c['key'].replace('_', ' ')} sites'")

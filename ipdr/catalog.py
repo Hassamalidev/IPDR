@@ -53,7 +53,12 @@ def _query_catalogue() -> dict:
                               f"GROUP BY v ORDER BY n DESC LIMIT 2000", max_rows=2000, ttl=3600)
         return [[r[0], int(r[1])] for r in res.rows]
 
+    pairs = db.cached_query(f"SELECT app_category, app_label, count() AS n FROM {t} WHERE {day} AND app_label != '' "
+                            f"GROUP BY app_category, app_label ORDER BY n DESC LIMIT 5000", max_rows=5000, ttl=3600)
     return {
+        # which stored app_label belongs to which app_category (each label has exactly one; checked 2026-12-07
+        # against the vendor's app_category_to_app_label_mapping.xlsx: no label disagrees)
+        "label_category": [[r[1], r[0]] for r in pairs.rows],
         "built": time.time(),
         # city values (kept under this key): the last part of loc; client_location itself is never used
         "client_location": col(concepts.LOC_CITY, "loc != ''"),
@@ -82,6 +87,8 @@ def load(refresh: bool = False) -> dict:
                 cached = None
         if cached and cached.get("db") != which:
             cached = None  # names from another database
+        if cached and "label_category" not in cached:
+            refresh = True  # written before app concepts were read from app_category
         if cached and not refresh and time.time() - cached.get("built", 0) < MAX_AGE:
             _data = cached
             _index.cache_clear()

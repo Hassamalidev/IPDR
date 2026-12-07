@@ -185,6 +185,45 @@ def test_wants_total(q, total):
     assert concepts.wants_total(q) is total
 
 
+@pytest.mark.parametrize("question", ["give me streaming applications", "top streaming apps in lahore",
+                                      "how many people used streaming services last week"])
+def test_streaming_means_the_streaming_categories(question):
+    c = concepts.match(question)[0]
+    assert c["key"] == "streaming"
+    assert concepts.condition("streaming") == "app_category IN ('Streaming', 'HTTP_Video', 'P2P_Video')"
+    # labels come from the data (every stored label of those categories), not a typed list
+    assert {"Youtube_QUIC_Video", "Spotify", "TikTok_Live", "DouYin_P2P_Video"} <= set(c["labels"])
+
+
+def test_vpn_is_tunneling_without_ssl_and_stun():
+    assert concepts.condition("vpn_proxy") == "(app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN'))"
+    labels = concepts.labels("vpn_proxy")
+    assert "SSL" not in labels and "STUN" not in labels and {"NordVPN", "iCloudPrivateRelay"} <= set(labels)
+    sql = concepts.ranking_sql("vpn_proxy", "2026-11-03", "2026-11-10")
+    assert "app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')" in sql and "NordVPN" not in sql
+    assert "app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN')" in dictionary.render_for_prompt()
+
+
+def test_vpn_sql_checks():
+    from ipdr.agent import concept_incomplete
+    q = "how many people used vpn last week"
+    good = "WHERE start_time >= 1 AND (app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN'))"
+    assert concept_incomplete(q, good) is None
+    keeps_ssl = "WHERE start_time >= 1 AND app_category = 'Tunneling'"
+    msg = concept_incomplete(q, keeps_ssl)
+    assert msg.startswith("Not accepted yet") and "SSL, STUN" in msg
+    typed = "WHERE start_time >= 1 AND app_label IN ('NordVPN', 'SurfsharkVPN', 'ExpressVPN')"
+    msg = concept_incomplete(q, typed)
+    assert msg.startswith("Check") and "app_category = 'Tunneling'" in msg
+    assert concept_incomplete(q, "WHERE start_time >= 1").startswith("Not accepted yet")
+
+
+def test_explore_category_group_filter():
+    b = explore.build(ExploreQuery(start="2026-11-09T00:00", end="2026-11-10T00:00",
+                                   filters=[FilterIn(field="app_group", op="eq", value="vpn_proxy")]))
+    assert "(app_category = 'Tunneling' AND app_label NOT IN ('SSL', 'STUN'))" in b.sql
+
+
 def test_entertainment_is_an_umbrella_concept():
     c = concepts.match("best app for entertainment in this month")[0]
     assert c["key"] == "entertainment"
